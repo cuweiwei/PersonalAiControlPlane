@@ -69,6 +69,15 @@ test("unified v2 HTTP API covers enrollment, tasks, artifacts, settings, and hea
     const taskId = created.body.task_id as string;
     const listing = await jsonRequest("/api/v2/tasks");
     assert.equal(listing.body.items.some((item: Record<string, any>) => item.id === taskId), true);
+    const dashboard = await jsonRequest("/api/v2/dashboard");
+    assert.equal(typeof dashboard.body.workOverview.observedAt, "string");
+    assert.equal(dashboard.body.workOverview.active.items.some((item: Record<string, any>) => item.id === taskId), true);
+    assert.equal(typeof dashboard.body.workOverview.active.total, "number");
+    assert.equal(typeof dashboard.body.workOverview.completedLast24h, "number");
+    assert.ok(Array.isArray(dashboard.body.workOverview.stalled.items));
+    assert.ok(Array.isArray(dashboard.body.workOverview.recentResults.items));
+    assert.ok(Array.isArray(dashboard.body.attention.items), "legacy dashboard attention remains available");
+    assert.equal(dashboard.body.latestResults.items.length <= 6, true, "legacy latestResults shape is retained");
     const assignment = tasks.assign(taskId, workerId);
     assert.ok(assignment);
 

@@ -1,24 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { AttentionPage } from "./attention/attention-page.ts";
 import { OfficePage } from "./office/office-page.ts";
 
 type Item = Record<string, any>;
 const h = React.createElement;
-const nav = [
-  ["/", "工作總覽"],
-  ["/office", "Virtual Office"],
-  ["/missions", "Missions"],
-  ["/skills", "工作技能"],
-  ["/goals", "長期目標"],
-  ["/routines", "例行工作"],
-  ["/attention", "待處理"],
-  ["/tasks", "任務"],
-  ["/workers", "執行裝置"],
-  ["/computers", "Computer Use"],
-  ["/models", "模型"],
-  ["/systems", "系統"],
-  ["/settings", "設定"],
+const primaryNav = [["/", "總覽"], ["/tasks", "任務"], ["/attention", "待處理"], ["/workers", "執行裝置"]] as const;
+const moreNav = [
+  ["/office", "Virtual Office"], ["/missions", "Missions"], ["/skills", "工作技能"],
+  ["/goals", "長期目標"], ["/routines", "例行工作"],
+  ["/computers", "Computer Use"], ["/models", "模型"], ["/systems", "系統"], ["/settings", "設定"],
 ] as const;
 const statusLabels: Record<string, string> = { QUEUED: "等待執行", ASSIGNED: "已派送", RUNNING: "執行中", STARTED: "執行中", ADMITTED: "已接案", NOT_STARTED: "尚未執行", APPLIED: "已套用", SUCCEEDED: "已完成", FAILED: "失敗", CANCELLED: "已取消", ONLINE: "線上", OFFLINE: "離線", DISABLED: "已停用", READY: "可用", HEALTHY: "健康", UNAVAILABLE: "目前無法使用", DEGRADED: "降級", UNKNOWN: "未知", OBSERVED: "已觀測", TERMINAL_CONFIRMED: "終態已確認", STOP_RECONCILIATION: "等待停機對帳", RECONCILIATION_REQUIRED: "需要對帳", NONE_CONFIRMED: "無副作用已確認", RELEASED: "已釋放", RELEASING: "釋放中", RESERVED: "已預留", HELD: "資源占用中", LOADED: "已載入", AVAILABLE: "可取得", PARTIAL: "部分可取得", PENDING: "等待中", RETRY_WAIT: "等待重試", IN_FLIGHT: "投遞中", DELIVERED: "已交付", ATTENTION: "需要處理" };
 
@@ -52,7 +43,11 @@ async function request(path: string, init: RequestInit = {}): Promise<Item> {
     },
   });
   const body = await response.json().catch(() => ({})) as Item;
-  if (!response.ok) throw new Error(display(body.error?.message ?? body.error?.code ?? `HTTP ${response.status}`));
+  if (!response.ok) {
+    const error = new Error(display(body.error?.message ?? body.error?.code ?? `HTTP ${response.status}`)) as Error & { status: number; code?: string; requestId?: string };
+    error.status = response.status; error.code = body.error?.code; error.requestId = body.requestId ?? response.headers.get("x-request-id") ?? undefined;
+    throw error;
+  }
   return body;
 }
 
@@ -63,11 +58,26 @@ function useRefresh(): [number, () => void] {
 }
 
 function Layout({ children, path, refresh }: { children: React.ReactNode; path: string; refresh(): void }) {
+  const [live, setLive] = useState(true);
   useEffect(() => {
     const source = new EventSource("/api/v2/events");
-    source.onmessage = refresh;
-    return () => source.close();
-  }, [refresh]);
+    let timer: number | undefined; let lastRead = 0; let invalidated = false;
+    const pathname = path;
+    const schedule = () => { invalidated = true; if (timer !== undefined) return; timer = window.setTimeout(() => {
+      timer = undefined; const delay = Math.max(0, 1000 - (Date.now() - lastRead));
+      if (delay) { timer = window.setTimeout(() => { timer = undefined; if (invalidated && document.visibilityState === "visible") { invalidated = false; lastRead = Date.now(); refresh(); } }, delay); return; }
+      if (invalidated && document.visibilityState === "visible") { invalidated = false; lastRead = Date.now(); refresh(); }
+    }, 500); };
+    source.onmessage = (event) => { let data: Item = {}; try { data = JSON.parse(event.data); } catch { return; }
+      const isTaskDetail = /^\/tasks\/[^/]+/.test(pathname); const relevant = isTaskDetail ? data.type === "task.updated" && data.taskId === decodeURIComponent(pathname.split("/")[2] ?? "") : pathname === "/tasks" ? data.type === "task.updated" : pathname === "/" ? ["task.updated", "system.updated"].includes(data.type) : true;
+      if (relevant) schedule();
+    };
+    source.onopen = () => { setLive(true); lastRead = Date.now(); refresh(); };
+    source.onerror = () => setLive(false);
+    const visible = () => { if (document.visibilityState === "visible") refresh(); };
+    document.addEventListener("visibilitychange", visible);
+    return () => { source.close(); if (timer !== undefined) window.clearTimeout(timer); document.removeEventListener("visibilitychange", visible); };
+  }, [refresh, path]);
   return h(
     React.Fragment,
     null,
@@ -77,9 +87,12 @@ function Layout({ children, path, refresh }: { children: React.ReactNode; path: 
       h("a", { className: "brand-link", href: "/" },
         h("span", { className: "brand-mark", "aria-hidden": true }, "P"),
         h("span", null, h("strong", null, "PERSONAL AI"), h("small", null, "CONTROL PLANE v2"))),
-      h("nav", { className: "primary-nav", "aria-label": "主要導覽" }, nav.map(([href, label]) =>
-        h("a", { key: href, href, "aria-current": path === href || (href !== "/" && path.startsWith(href)) ? "page" : undefined }, label))),
-      h("div", { className: "portal-connection", role: "status" }, h("i", { "aria-hidden": true }), h("span", null, "工作空間"), h("small", null, "v2")),
+      h("nav", { className: "primary-nav", "aria-label": "主要導覽" },
+        primaryNav.map(([href, label]) => h("a", { key: href, href, "aria-current": path === href || (href !== "/" && path.startsWith(href)) ? "page" : undefined }, label)),
+        h("details", { className: "more-nav", open: moreNav.some(([href]) => path === href || path.startsWith(`${href}/`)) || undefined },
+          h("summary", { "aria-current": moreNav.some(([href]) => path === href || path.startsWith(`${href}/`)) ? "page" : undefined }, "更多"),
+          h("div", { className: "more-nav-menu" }, moreNav.map(([href, label]) => h("a", { key: href, href, "aria-current": path === href || path.startsWith(`${href}/`) ? "page" : undefined }, label))))),
+      h("div", { className: "portal-connection", role: "status" }, h("i", { "aria-hidden": true }), h("span", null, live ? "即時更新" : "即時更新已中斷"), h("small", null, "v2")),
     ),
     h("main", null, children),
     h("footer", null, "Hermes thinks · ContextHub remembers · Control Plane coordinates · Workers execute"),
@@ -105,87 +118,167 @@ function Details({ item }: { item: Item }) {
 
 function Home({ refreshVersion }: { refreshVersion: number }) {
   const [data, setData] = useState<Item | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  useEffect(() => {
-    let alive = true;
-    request("/api/v2/dashboard")
-      .then((dashboard) => alive && setData(dashboard))
-      .catch((reason) => alive && setError(reason));
-    return () => { alive = false; };
-  }, [refreshVersion]);
-  if (!data) return error ? h(React.Fragment, null, h(ErrorPanel, { error }), h("button", { type: "button", onClick: () => setError(null) }, "重新載入")) : h(Loading);
-  const systems = data.systems?.items ?? []; const recent = data.recentTasks?.items ?? []; const latest = data.latestResults?.items ?? []; const summary = data.summary24h ?? {};
-  const attention = data.attention?.items ?? [];
-  const visibleTasks = [...recent, ...latest].filter((task: Item, index, all) => all.findIndex((other: Item) => other.id === task.id) === index).slice(0, 5);
+  const [error, setError] = useState<unknown>(null); const [lastReadAt, setLastReadAt] = useState("");
+  const activeRead = useRef<{ id: number; controller: AbortController; promise: Promise<Item> } | null>(null); const nextReadId = useRef(0); const queuedRead = useRef(false);
+  const load = useCallback((background = false): Promise<Item> => {
+    if (activeRead.current) { if (background) { queuedRead.current = true; return activeRead.current.promise; } activeRead.current.controller.abort(); }
+    const controller = new AbortController(); const readId = ++nextReadId.current;
+    const promise = request("/api/v2/dashboard", { signal: controller.signal }).then((value) => { if (activeRead.current?.id === readId) { setData(value); setLastReadAt(new Date().toISOString()); setError(null); } return value; }).catch((reason) => { if (!controller.signal.aborted && activeRead.current?.id === readId) setError(reason); throw reason; }).finally(() => { if (activeRead.current?.id === readId) { activeRead.current = null; if (queuedRead.current) { queuedRead.current = false; queueMicrotask(() => void load(true).catch(() => {})); } } });
+    activeRead.current = { id: readId, controller, promise }; return promise;
+  }, []);
+  useEffect(() => { void load(true).catch(() => {}); }, [refreshVersion, load]);
+  useEffect(() => () => { queuedRead.current = false; activeRead.current?.controller.abort(); activeRead.current = null; nextReadId.current++; }, []);
+  if (!data) return error ? h(React.Fragment, null, h(ErrorPanel, { error }), h("button", { type: "button", onClick: () => void load(false).catch(() => {}) }, "重新載入")) : h(Loading);
+  const systems = data.systems?.items ?? []; const recent = data.recentTasks?.items ?? []; const latest = data.latestResults?.items ?? [];
+  const overview = data.workOverview;
+  const active = overview?.active?.items ?? recent.filter((task: Item) => ["QUEUED", "ASSIGNED", "RUNNING"].includes(task.status)).slice(0, 5);
+  const stalled = overview?.stalled?.items ?? [];
+  const results = overview?.recentResults?.items ?? latest.filter((task: Item) => task.status === "SUCCEEDED").slice(0, 5);
+  const completed = overview?.completedLast24h ?? "暫無資料";
+  const taskUrl = (statuses?: string, sort?: string) => { const params = new URLSearchParams(); if (statuses) params.set("status", statuses); if (sort) params.set("sort", sort); return `/tasks${params.size ? `?${params}` : ""}`; };
   return h(React.Fragment, null,
+    error ? h("p", { className: "notice error", role: "alert" }, `目前顯示上次工作總覽資料：${(error as Error).message} · 最後觀察 ${time(overview?.observedAt ?? data.recentTasks?.observedAt ?? lastReadAt)}`, h("button", { type: "button", onClick: () => void load(false).catch(() => {}) }, "重新載入")) : null,
     h("section", { className: "portal-hero" },
       h("div", { className: "hero-copy" }, h("span", { className: "hero-monogram", "aria-hidden": true }, "P"), h("div", null,
         h("p", { className: "eyebrow" }, "WORKSPACE OVERVIEW / V2"),
-        h("h1", null, "今天，一起完成。"),
-        h("p", null, "Hermes 協調團隊；Control Plane 保留每一筆執行、成果與交付證據。"))),
-      h("div", { className: "hero-actions" }, h("a", { className: "button-link", href: "/missions/new" }, "＋ 交辦工作"), h("a", { className: "button-link secondary", href: "/office" }, "開啟 Virtual Office →"))),
+        h("h1", null, "工作總覽"),
+        h("p", null, "從 Hermes 交辦工作，並查看 ContextHub 記憶整合與執行狀態。"))),
+      h("div", { className: "hero-actions" }, h("a", { className: "button-link", href: systems.find((item: Item) => item.id === "hermes")?.entryUrl ?? "/systems", target: systems.find((item: Item) => item.id === "hermes")?.entryUrl ? "_blank" : undefined, rel: "noreferrer" }, "開啟 Hermes →"), h("a", { className: "button-link secondary", href: systems.find((item: Item) => item.id === "contexthub")?.entryUrl ?? "/systems" }, "開啟 ContextHub →"))),
     h("section", { className: "metric-grid" },
-      h(Card, { title: "Hermes", value: systems.find((item: Item) => item.id === "hermes")?.status ?? "UNKNOWN", detail: "目前觀測" }),
-      h(Card, { title: "ContextHub", value: systems.find((item: Item) => item.id === "contexthub")?.status ?? "UNKNOWN", detail: "目前觀測" }),
-      h(Card, { title: "正在執行", value: data.running?.items ?? 0, detail: "所有期間" }),
-      h(Card, { title: "今日已完成", value: summary.countsByStatus?.SUCCEEDED ?? 0, detail: "最近 24 小時" })),
+      h(Card, { title: "Hermes", value: systems.find((item: Item) => item.id === "hermes")?.status ?? "UNKNOWN", detail: "服務健康" }),
+      h(Card, { title: "ContextHub", value: systems.find((item: Item) => item.id === "contexthub")?.memoryIntegrationConfigured === true ? "已設定" : systems.find((item: Item) => item.id === "contexthub")?.memoryIntegrationConfigured === false ? "未設定" : systems.find((item: Item) => item.id === "contexthub")?.status ?? "UNKNOWN", detail: "Hermes 記憶整合" }),
+      h(Card, { title: "進行中工作", value: overview?.active?.total ?? "暫無資料", detail: overview ? "等待、已派送與執行中" : "舊版快照僅能列出部分項目" }),
+      h(Card, { title: "最近 24 小時完成", value: completed ?? "暫無資料", detail: "依完成時間計算" })),
     h("section", { className: "workspace-grid" },
       h("article", { className: "card workspace-team" },
         h("div", { className: "section-heading" }, h("div", null, h("p", { className: "eyebrow" }, "YOUR TEAM"), h("h2", null, "工作室裡的夥伴")), h("a", { className: "button-link secondary", href: "/office" }, "看 Office →")),
         systems.map((item: Item) => h("div", { className: "evidence-row", key: item.id }, h("span", { className: "avatar-mark" }, String(item.name ?? item.id).slice(0, 1)), h("div", { className: "grow" }, item.entryUrl ? h("a", { href: item.entryUrl, target: "_blank", rel: "noreferrer" }, h("strong", null, item.name ?? item.id)) : h("strong", null, item.name ?? item.id), h("small", null, `${display(item.type)} · ${time(item.checkedAt)}`)), h(Status, { value: item.status }))),
-        h("div", { className: "subsection-heading" }, h("h3", null, "正在推進的工作"), h("a", { href: "/tasks" }, "全部任務 →")),
-        visibleTasks.length ? visibleTasks.map((task: Item) => h("div", { className: "evidence-row compact", key: task.id }, h("div", { className: "grow" }, h("a", { href: `/tasks/${task.id}` }, task.title), h("small", null, `${display(task.taskType)} · ${time(task.createdAt)}`)), h(Status, { value: task.status }))) : h("p", { className: "empty-copy" }, "尚未建立正式任務。")),
+        h("div", { className: "subsection-heading" }, h("h3", null, "進行中工作"), h("a", { href: taskUrl("QUEUED,ASSIGNED,RUNNING") }, "查看進行中任務 →")),
+        active.length ? active.map((task: Item) => h("div", { className: "evidence-row compact", key: task.id }, h("div", { className: "grow" }, h("a", { href: `/tasks/${encodeURIComponent(task.id)}` }, task.title), h("small", null, `最後更新 ${time(task.updatedAt)}`)), h(Status, { value: task.status }))) : h("p", { className: "empty-copy" }, "目前沒有進行中的工作。"),
+        h("a", { className: "button-link secondary", href: taskUrl("QUEUED,ASSIGNED,RUNNING") }, "查看進行中工作 →"),
+        h("div", { className: "subsection-heading" }, h("h3", null, "派工受阻超過 24 小時"), h("a", { href: taskUrl("QUEUED") }, "查看等待執行的任務 →")),
+        stalled.length ? stalled.map((task: Item) => h("div", { className: "evidence-row compact", key: task.id }, h("div", { className: "grow" }, h("a", { href: `/tasks/${encodeURIComponent(task.id)}` }, task.title), h("small", null, `${task.primaryReason} · 受阻自 ${time(task.blockedSince)}`)), h(Status, { value: "QUEUED" }))) : h("p", { className: "empty-copy" }, overview ? "目前沒有符合條件的派工受阻工作。" : "舊版快照沒有足夠的受阻證據。")),
       h("aside", { className: "card attention-panel" },
-        h("p", { className: "eyebrow" }, "NEEDS YOUR ATTENTION"), h("h2", null, attention.length ? "有工作需要查看" : "目前沒有需要處理的工作"), h("p", null, attention.length ? "補齊資訊或處理阻礙，團隊就能接著往下做。" : "Control Plane 目前沒有回報需要你介入的事項。"),
-        attention.slice(0, 5).map((item: Item) => h("div", { className: "attention-row", key: item.taskId }, h(Status, { value: "ATTENTION" }), h("div", { className: "grow" }, h("a", { href: `/tasks/${item.taskId}` }, item.taskId), h("small", null, item.primaryReason))),
+        h("p", { className: "eyebrow" }, "NEEDS YOUR ATTENTION"), h("h2", null, "待處理中心"), h("p", null, "查看 Agent Work service 持久化的待處理項目。"),
+        null,
         h("a", { className: "button-link secondary full-action", href: "/attention" }, "查看待處理 →"),
-        h("div", { className: "subsection-heading result-heading" }, h("h3", null, "最近成果")),
-        latest.slice(0, 2).map((item: Item) => h("div", { className: "result-row", key: item.id }, h("strong", null, item.title), h("small", null, `${statusLabels[item.status] ?? item.status} · ${time(item.createdAt)}`)))),
-    ),
-    ),
-    h("section", { className: "activity-strip" }, h("span", { className: "activity-title" }, "最近動態"), visibleTasks.slice(0, 3).map((task: Item) => h("span", { key: `activity-${task.id}` }, `${time(task.createdAt)} · ${task.title}`))),
+        h("div", { className: "subsection-heading result-heading" }, h("h3", null, "最近成果"), h("a", { href: taskUrl("SUCCEEDED", "finished_desc") }, "查看已完成任務 →")),
+        results.length ? results.slice(0, 5).map((item: Item) => h("div", { className: "result-row", key: item.id }, h("strong", null, h("a", { href: `/tasks/${encodeURIComponent(item.id)}#results` }, item.title)), h("small", null, `完成於 ${time(item.finishedAt)}`), h("a", { href: `/tasks/${encodeURIComponent(item.id)}#results` }, "查看成果 →"))) : h("p", { className: "empty-copy" }, "目前沒有已完成成果.")),
+      ),
+    h("section", { className: "activity-strip" }, h("span", { className: "activity-title" }, `資料更新 ${time(overview?.observedAt ?? data.recentTasks?.observedAt ?? lastReadAt)}`)),
   );
 }
 
 function TaskDetail({ id, refreshVersion }: { id: string; refreshVersion: number }) {
-  const [item, setItem] = useState<Item | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [busy, setBusy] = useState(false);
-  useEffect(() => { request(`/api/v2/tasks/${encodeURIComponent(id)}`).then(setItem).catch(setError); }, [id, refreshVersion]);
-  if (error) return h(ErrorPanel, { error });
+  const [item, setItem] = useState<Item | null>(null); const [error, setError] = useState<unknown>(null);
+  const [busy, setBusy] = useState(false); const [message, setMessage] = useState(""); const [selectedRun, setSelectedRun] = useState(""); const [uncertain, setUncertain] = useState<Item | null>(null);
+  const [preview, setPreview] = useState<Item | null>(null); const [previewError, setPreviewError] = useState(""); const [failedArtifact, setFailedArtifact] = useState<string | null>(null); const previewController = useRef<AbortController | null>(null);
+  const [lastReadAt, setLastReadAt] = useState(""); const activeRead = useRef<{ id: number; controller: AbortController; promise: Promise<Item> } | null>(null); const readIdRef = useRef(0); const queuedRead = useRef(false); const latestRevision = useRef(-1);
+  const load = useCallback((background = false): Promise<Item> => {
+    if (activeRead.current) { if (background) { queuedRead.current = true; return activeRead.current.promise; } activeRead.current.controller.abort(); }
+    const controller = new AbortController(); const readId = ++readIdRef.current;
+    const promise = request(`/api/v2/tasks/${encodeURIComponent(id)}`, { signal: controller.signal }).then((value) => { if (activeRead.current?.id === readId && Number(value.revision ?? 0) >= latestRevision.current) { latestRevision.current = Number(value.revision ?? 0); setItem(value); setLastReadAt(new Date().toISOString()); setError(null); } return value; }).catch((reason) => { if (!controller.signal.aborted && activeRead.current?.id === readId) setError(reason); throw reason; }).finally(() => { if (activeRead.current?.id === readId) { activeRead.current = null; if (queuedRead.current) { queuedRead.current = false; queueMicrotask(() => void load(true).catch(() => {})); } } });
+    activeRead.current = { id: readId, controller, promise }; return promise;
+  }, [id]);
+  useEffect(() => { void load(true).catch(() => {}); }, [id, refreshVersion, load]);
+  useEffect(() => () => { queuedRead.current = false; activeRead.current?.controller.abort(); activeRead.current = null; readIdRef.current++; }, []);
+  useEffect(() => { if (window.location.hash === "#results") requestAnimationFrame(() => { const heading = document.getElementById("results-heading"); heading?.scrollIntoView(); heading?.focus(); }); }, [item?.id]);
+  useEffect(() => { previewController.current?.abort(); setPreview(null); setPreviewError(""); setFailedArtifact(null); return () => previewController.current?.abort(); }, [selectedRun, id]);
+  useEffect(() => { try { const pending = sessionStorage.getItem(`task-op:${id}`); if (pending) { setUncertain(JSON.parse(pending)); setMessage("此分頁有尚未確認的操作；請讀取任務現況後查詢原操作結果。"); } } catch { /* Memory-only fallback when session storage is unavailable. */ } }, [id]);
+  useEffect(() => { const states = (Array.isArray(item?.delivery) ? item.delivery : item?.delivery ? [item.delivery] : []).map((entry: Item) => entry.state); if (!states.some((state: string) => ["PENDING", "IN_FLIGHT", "RETRY_WAIT"].includes(state))) return; const timer = window.setInterval(() => { if (document.visibilityState === "visible") void load(true).catch(setError); }, 15_000); return () => window.clearInterval(timer); }, [item?.delivery, id, load]);
+  if (error && !item) return h(React.Fragment, null, h("p", { className: "notice error", role: "alert" }, `讀取失敗：${(error as Error).message} · 最後成功讀取 ${time(lastReadAt)}`), h("button", { type: "button", onClick: () => void load(false).catch(setError) }, "重新載入"));
   if (!item) return h(Loading);
-  const action = async (suffix: string) => {
-    setBusy(true);
-    try { const retry = suffix === "retry"; await request(`/api/v2/tasks/${encodeURIComponent(id)}/${suffix}`, { method: "POST", ...(retry ? { headers: { "idempotency-key": `ui-retry-${id}-${item.revision}`, "if-match": `task-${item.revision}` }, body: JSON.stringify({ expected_run_id: item.currentRunId, expected_task_revision: item.revision }) } : {}) }); setItem(await request(`/api/v2/tasks/${encodeURIComponent(id)}`)); }
-    catch (reason) { setError(reason); }
-    finally { setBusy(false); }
+  const currentRun = item.currentRunId ?? ""; const defaultRun = (item.runs ?? []).some((value: Item) => value.id === currentRun) ? currentRun : ""; const chosenRun = selectedRun === "__legacy__" ? "" : selectedRun || defaultRun; const selectedRunOption = selectedRun === "__legacy__" ? "__legacy__" : chosenRun;
+  const run = (item.runs ?? []).find((value: Item) => value.id === chosenRun);
+  const dispatch = item.dispatch as Item | null; const reasons = item.executionSemantics === "platform_v2" && (["STOP_RECONCILIATION", "RECONCILIATION_REQUIRED"].includes(item.waitingReason) || (["FAILED", "CANCELLED"].includes(item.status) && (["UNKNOWN"].includes(item.executionCertainty) || ["HELD", "RELEASING", "UNKNOWN"].includes(item.occupancy))));
+  const dispatchFromOldRun = dispatch?.runId ? dispatch.runId !== currentRun : item.executionSemantics === "platform_v2" || Boolean(item.currentRun?.createdAt && dispatch?.evaluatedAt && Date.parse(dispatch.evaluatedAt) < Date.parse(item.currentRun.createdAt));
+  const primaryReason = dispatchFromOldRun ? null : dispatch?.primaryReason;
+  const progress = item.progress?.message ?? item.progress?.text ?? item.progress?.phase;
+  const storedResult = run ? run.result : item.executionSemantics !== "platform_v2" ? item.result : null; const plainResult = storedResult?.result && typeof storedResult.result === "object" ? storedResult.result : storedResult; const summaryText = (storedResult?.resultManifest?.text ?? plainResult?.text ?? plainResult?.stdout ?? storedResult?.resultManifest?.summary);
+  const runArtifacts = (item.artifacts ?? []).filter((artifact: Item) => artifact.direction === "OUTPUT" && (run ? artifact.runId === chosenRun : !artifact.runId));
+  const delivery = Array.isArray(item.delivery) ? item.delivery.filter((entry: Item) => run ? entry.runId === chosenRun : !entry.runId) : item.delivery ? [item.delivery] : [];
+  const operation = async (kind: "cancel" | "retry" | "delivery", eventId?: string) => {
+    if (uncertain) { setMessage("請先查詢尚未確認的原操作；目前已停用其他寫入。"); return; }
+    if (kind === "cancel" && !window.confirm(`要取消「${item.title}」嗎？${item.executionSemantics === "platform_v2" && item.currentAttemptId ? "任務已派送；系統會等待停機證據確認結果與資源釋放。" : ""}`)) return;
+    if (kind === "retry" && !window.confirm("這會建立新執行輪次，並保留舊輪次成果。要繼續嗎？")) return;
+    const storageKey = `task-op:${id}`; let pending: Item;
+    try { const saved = sessionStorage.getItem(storageKey); const prior = saved ? JSON.parse(saved) as Item : null;
+      if (prior && prior.kind === kind && (kind !== "delivery" || prior.eventId === eventId)) pending = prior;
+      else { const key = crypto.randomUUID(); const body = kind === "cancel" ? { expected_revision: item.revision } : kind === "retry" ? { expected_run_id: item.currentRunId, expected_task_revision: item.revision } : { event_id: eventId }; const endpoint = kind === "delivery" ? `/api/v2/tasks/${encodeURIComponent(id)}/delivery/retry` : `/api/v2/tasks/${encodeURIComponent(id)}/${kind}`; pending = { id, kind, eventId, key, body, endpoint, createdAt: Date.now() }; try { sessionStorage.setItem(storageKey, JSON.stringify(pending)); } catch { /* Page memory remains sufficient for this attempt. */ } }
+    } catch { pending = { id, kind, key: crypto.randomUUID(), body: kind === "cancel" ? { expected_revision: item.revision } : kind === "retry" ? { expected_run_id: item.currentRunId, expected_task_revision: item.revision } : { event_id: eventId }, endpoint: kind === "delivery" ? `/api/v2/tasks/${encodeURIComponent(id)}/delivery/retry` : `/api/v2/tasks/${encodeURIComponent(id)}/${kind}` }; }
+    setBusy(true); setMessage(""); setError(null);
+    try { const result = await request(pending.endpoint, { method: "POST", headers: { "idempotency-key": pending.key }, body: JSON.stringify(pending.body) });
+      const identifiable = kind === "cancel" ? result.id === id && ["CANCELLED", "SUCCEEDED", "FAILED"].includes(result.status) : kind === "retry" ? result.id === id && result.previousRunId === pending.body.expected_run_id && result.currentRunId && result.currentRunId !== pending.body.expected_run_id : result.taskId === id && result.eventId === eventId && ["PENDING", "IN_FLIGHT", "RETRY_WAIT", "ATTENTION", "DELIVERED"].includes(result.state);
+      if (!identifiable) { setUncertain(pending); setMessage("操作結果待確認；可查詢原操作結果並安全重送。詳情仍可繼續查看。"); return; }
+      try { sessionStorage.removeItem(storageKey); } catch { /* Ignore unavailable storage. */ }
+      if (kind === "cancel" && result.status === "CANCELLED" && item.executionSemantics === "platform_v2" && item.currentAttemptId) setMessage("已提出取消，等待伺服器確認停機結果與資源釋放。");
+      else setMessage(kind === "retry" ? `已建立新輪次，狀態為 ${statusLabels[result.status] ?? result.status ?? "等待派工"}。` : kind === "delivery" ? `Hermes 投遞已更新：${statusLabels[result.state] ?? result.state ?? "已安排"}。` : `伺服器回報：${statusLabels[result.status] ?? result.status}。`);
+      if (kind === "retry") setSelectedRun(""); await load().catch(setError);
+    } catch (reason) { const code = (reason as Item)?.code; if (["TASK_CHANGED", "INVALID_TASK_STATE", "RECOVERY_RECONCILIATION_REQUIRED", "DELIVERY_NOT_FOUND", "IDEMPOTENCY_CONFLICT"].includes(code)) { setMessage(`操作未套用：${code}。已更新最新任務資料；請確認後重新操作。`); try { sessionStorage.removeItem(storageKey); } catch {} await load().catch((loadError) => setError(loadError)); }
+      else { setUncertain(pending); setMessage("操作結果待確認。使用下方控制以相同 key 與 body 查詢原操作；詳情資料已保留。"); }
+    } finally { setBusy(false); }
   };
+  const openPreview = async (artifact: Item) => { previewController.current?.abort(); const controller = new AbortController(); previewController.current = controller; setPreviewError(""); setFailedArtifact(null); const identity = `${id}:${chosenRun}:${artifact.id}`; setPreview({ loading: true, identity, artifact }); try { const result = await request(`/api/v2/artifacts/${encodeURIComponent(artifact.id)}/preview`, { signal: controller.signal }); setPreview((current) => current?.identity === identity ? { ...result, identity, artifact } : current); } catch (reason) { if (controller.signal.aborted) return; setPreview((current) => current?.identity === identity ? { ...current, loading: false } : current); const err = reason as Item; const knownFileError = err.code === "ARTIFACT_EXPIRED" ? "檔案已過期。" : err.code === "ARTIFACT_PURGING" ? "檔案正在清除。" : err.code === "ARTIFACT_MISSING" || err.code === "ARTIFACT_NOT_FOUND" || err.status === 404 ? "找不到檔案。" : err.code === "PREVIEW_UNSUPPORTED" || err.status === 415 ? "此檔案類型不支援預覽；仍可下載。" : err.message; setPreviewError(knownFileError); if (["ARTIFACT_EXPIRED", "ARTIFACT_PURGING", "ARTIFACT_MISSING", "ARTIFACT_NOT_FOUND"].includes(err.code) || err.status === 404) setFailedArtifact(artifact.id); } };
+  const title = item.title;
+  const reasonNames: Record<string, string> = { WORKER_OFFLINE: "執行裝置離線", CAPACITY_BUSY: "執行容量繁忙", WORKSPACE_MISSING: "找不到指定工作區", WORKER_DISABLED: "執行裝置已停用", WORKER_PAUSED: "執行裝置已暫停", MODEL_UNAVAILABLE: "指定模型目前無法使用", RUNTIME_UNAVAILABLE: "指定 runtime 目前無法使用" };
+  const reasonHint = primaryReason ? `等待原因：${reasonNames[primaryReason] ?? primaryReason}${dispatch?.blockedSince ? ` · 自 ${time(dispatch.blockedSince)}` : ""}` : item.status === "QUEUED" ? "等待派工；目前沒有回報派工原因。" : "";
+  const statusText = reasons ? "執行或停機結果待確認" : item.status === "QUEUED" ? (primaryReason ? `派工等待：${reasonNames[primaryReason] ?? primaryReason}` : "等待派工") : item.status === "ASSIGNED" ? "已派送" : item.status === "RUNNING" ? "執行中" : item.status === "FAILED" ? `執行失敗${item.failure?.message ? `：${item.failure.message}` : ""}` : item.status === "SUCCEEDED" ? "執行已完成" : item.status === "CANCELLED" ? "已取消" : statusLabels[item.status] ?? item.status;
+  const nextStep = reasons ? "手動更新狀態，並檢查停止證據及執行裝置。" : primaryReason === "WORKER_OFFLINE" || primaryReason === "WORKER_DISABLED" || primaryReason === "WORKER_PAUSED" ? "請恢復執行裝置可用性，任務會在符合條件後繼續派送。" : primaryReason === "CAPACITY_BUSY" ? "目前裝置忙碌，可等待容量釋出後自動派工。" : primaryReason === "WORKSPACE_MISSING" ? `請核對指定工作區 ${item.execution?.workspaceId ?? ""} 是否存在並已授權。` : primaryReason ? `請核對指定執行條件：${reasonNames[primaryReason] ?? primaryReason}。` : item.status === "FAILED" ? "檢查失敗摘要；符合復原條件後可建立新輪次。" : item.status === "SUCCEEDED" ? "檢查成果、驗證與 Hermes 投遞。" : "等待下一次執行回報。";
+  const targetWorker = item.resolvedExecution?.workerId ?? dispatch?.candidates?.[0]?.workerId;
   return h(React.Fragment, null,
-    h("div", { className: "section-heading" }, h("div", null, h("p", { className: "eyebrow" }, "任務詳情"), h("h1", null, item.title)), h(Status, { value: item.status })),
-    h("div", { className: "actions" }, ["QUEUED", "ASSIGNED", "RUNNING"].includes(item.status) ? h("button", { type: "button", disabled: busy, onClick: () => void action("cancel") }, "取消任務") : null, item.status === "FAILED" ? h("button", { type: "button", disabled: busy, onClick: () => void action("retry") }, "重新執行") : null),
-    h("section", { className: "detail-card card" }, h("h2", null, "摘要"), h(Details, { item: { taskType: item.taskType, source: item.source, executionSemantics: item.executionSemantics, executionCertainty: item.executionCertainty, waitingReason: item.waitingReason ?? "—", occupancy: item.occupancy, effectState: item.effectState, validation: item.validation?.state, delivery: item.delivery?.state ?? item.delivery?.[0]?.state ?? "—", correlationId: item.correlationId, worker: item.resolvedExecution?.workerId ?? item.execution?.workerId ?? "自動選擇", runtime: item.resolvedExecution?.runtime ?? "—", model: item.resolvedExecution?.model ?? item.execution?.model, workspace: item.resolvedExecution?.workspaceId ?? item.execution?.workspaceId ?? "—", run: item.currentRunId, priority: item.priority, attemptCount: item.attemptCount, createdAt: time(item.createdAt), instruction: item.instruction, result: item.result, failure: item.failure } })),
-    h("section", { className: "card" }, h("h2", null, "執行輪次與成果"), h("div", { className: "card-grid" }, (item.runs ?? []).map((run: Item) => h("article", { className: "card", key: run.id }, h("div", { className: "card-title-row" }, h("strong", null, `第 ${run.runNumber} 輪`), h(Status, { value: run.status })), h("p", null, `${run.trigger} · ${run.attemptsUsed}/${run.maxAttempts} 次 · ${time(run.createdAt)}`), run.result ? h("pre", null, display(run.result)) : null))), (item.artifacts ?? []).map((artifact: Item) => h("p", { key: artifact.id }, h(Status, { value: artifact.availability }), " ", artifact.filename, " · ", h("a", { href: `/api/v2/artifacts/${artifact.id}/preview` }, "預覽"), " · ", h("a", { href: `/api/v2/artifacts/${artifact.id}/download` }, "下載"))), item.delivery?.length ? h("div", { className: "notice" }, item.delivery.map((delivery: Item) => h("p", { key: delivery.eventId }, `Hermes：${statusLabels[delivery.state] ?? delivery.state} · ${delivery.lastError ?? ""}`, ["RETRY_WAIT", "ATTENTION"].includes(delivery.state) ? h("button", { type: "button", onClick: () => void request(`/api/v2/tasks/${id}/delivery/retry`, { method: "POST", headers: { "idempotency-key": `ui-delivery-${delivery.eventId}` }, body: JSON.stringify({ event_id: delivery.eventId }) }).then(() => setItem({ ...item })) }, "重新投遞") : null))) : null),
-    h("section", { className: "card" }, h("h2", null, "事件時間線"), h("div", { className: "timeline" }, (item.events ?? []).map((event: Item) => h("article", { key: event.eventId }, h(Status, { value: event.type }), h("span", null, time(event.createdAt)), h("p", null, display(event.payload))))), h("details", null, h("summary", null, "技術詳細資料"), h("pre", null, JSON.stringify({ revision: item.revision, execution: item.execution, dispatch: item.dispatch }, null, 2)))),
+    h("div", { className: "section-heading" }, h("div", null, h("p", { className: "eyebrow" }, "任務詳情"), h("h1", null, title)), h(Status, { value: item.status })),
+    h("p", { className: "notice", role: message ? "status" : undefined }, statusText, reasonHint ? ` · ${reasonHint}` : ""),
+    item.executionSemantics === "platform_v2" && item.waitingReason ? h("p", { className: "notice" }, `執行確定性：${statusLabels[item.executionCertainty] ?? item.executionCertainty} · 資源：${statusLabels[item.occupancy] ?? item.occupancy}`, item.resolvedExecution?.workerId ? ` · 裝置 ${item.resolvedExecution.workerId}` : "") : null,
+    ["ASSIGNED", "RUNNING"].includes(item.status) ? h("p", { className: "notice" }, progress ? `進度：${progress}` : "尚無進度回報。", item.resolvedExecution?.workerId ? ` · 實際裝置 ${item.resolvedExecution.workerId}` : "") : null,
+    error ? h("p", { className: "notice error", role: "alert" }, `目前顯示上次資料：${(error as Error).message} · 最後成功讀取 ${time(lastReadAt)}`) : null,
+    h("div", { className: "actions" }, h("a", { className: "button-link secondary", href: window.history.state?.returnTo ?? "/tasks" }, "返回任務清單"), ["QUEUED", "ASSIGNED", "RUNNING"].includes(item.status) ? h("button", { type: "button", disabled: busy || Boolean(uncertain), onClick: () => void operation("cancel") }, "取消任務") : null, item.status === "FAILED" && !reasons ? h("button", { type: "button", disabled: busy || Boolean(uncertain) || (item.executionSemantics === "platform_v2" && (!["NOT_STARTED", "TERMINAL_CONFIRMED"].includes(item.executionCertainty) || !["RELEASED", "NONE"].includes(item.occupancy))), onClick: () => void operation("retry") }, "重新執行") : null, h("button", { type: "button", disabled: busy, onClick: () => void load(false).catch(setError) }, "更新狀態")),
+    message ? h("p", { className: "notice", role: uncertain || message.includes("未套用") ? "alert" : "status" }, message, uncertain ? h("button", { type: "button", disabled: busy, onClick: async () => { setBusy(true); try { const result = await request(uncertain.endpoint, { method: "POST", headers: { "idempotency-key": uncertain.key }, body: JSON.stringify(uncertain.body) }); const kind = uncertain.kind; const confirmed = kind === "cancel" ? result.id === id && ["CANCELLED", "SUCCEEDED", "FAILED"].includes(result.status) : kind === "retry" ? result.id === id && result.previousRunId === uncertain.body.expected_run_id && result.currentRunId && result.currentRunId !== uncertain.body.expected_run_id : kind === "delivery" && result.taskId === id && result.eventId === uncertain.eventId && ["PENDING", "IN_FLIGHT", "RETRY_WAIT", "ATTENTION", "DELIVERED"].includes(result.state); if (!confirmed) { setMessage("伺服器回應尚無法確認原操作；原請求仍保留，可再查詢。"); return; } setMessage(`原操作回覆：${statusLabels[result.status ?? result.state] ?? result.status ?? result.state ?? "已確認"}。`); setUncertain(null); try { sessionStorage.removeItem(`task-op:${id}`); } catch {} await load().catch(setError); } catch (reason) { setMessage(`尚未取得原操作回覆：${(reason as Error).message}。可再次查詢。`); } finally { setBusy(false); } } }, "查詢原操作結果") : null) : null,
+    h("section", { className: "detail-card card" }, h("h2", null, "狀態與下一步"), h("p", null, statusText), h("p", null, nextStep), (targetWorker || ["WORKER_OFFLINE", "WORKER_DISABLED", "WORKER_PAUSED"].includes(primaryReason)) && (reasons || primaryReason) ? h("a", { className: "button-link secondary", href: targetWorker ? `/workers/${encodeURIComponent(targetWorker)}` : "/workers" }, "查看執行裝置") : null, h(Details, { item: { taskType: item.taskType, source: item.source, executionSemantics: item.executionSemantics, executionCertainty: item.executionCertainty, waitingReason: item.waitingReason ?? "—", occupancy: item.occupancy, effectState: item.effectState, validation: item.validation?.state, resolvedWorker: item.resolvedExecution?.workerId ?? "未提供", specifiedWorker: item.execution?.workerId ?? "自動選擇", runtime: item.resolvedExecution?.runtime ?? item.execution?.runtime ?? "—", model: item.resolvedExecution?.model ?? item.execution?.model, workspace: item.resolvedExecution?.workspaceId ?? item.execution?.workspaceId ?? "—", run: item.currentRunId, priority: item.priority, attemptCount: item.attemptCount, createdAt: time(item.createdAt), updatedAt: time(item.updatedAt), failure: item.failure } })),
+    item.taskType === "opencode" ? h("section", { className: "card" }, h("h2", null, "OpenCode 執行紀錄"), h(Details, { item: { requestedAgent: item.payload?.agent, actualAgent: item.result?.result?.opencodeAgent?.actual ?? item.result?.opencodeAgent?.actual, requestedMode: item.payload?.agent_mode, actualMode: item.result?.result?.opencodeAgent?.mode ?? item.result?.opencodeAgent?.mode, session: item.result?.result?.opencodeAgent?.sessionId ?? item.result?.opencodeAgent?.sessionId, childSessionId: item.result?.result?.opencodeAgent?.childSessionId ?? item.result?.opencodeAgent?.childSessionId } })) : null,
+    h("section", { className: "card", id: "results" }, h("h2", { id: "results-heading", tabIndex: -1 }, "成果"), h("label", null, "執行輪次", h("select", { value: selectedRunOption, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => { setSelectedRun(event.target.value); setPreview(null); } }, (item.runs ?? []).slice().reverse().map((value: Item) => h("option", { key: value.id, value: value.id }, `第 ${value.runNumber} 輪 · ${statusLabels[value.status] ?? value.status}`)), !(item.runs ?? []).length || (item.artifacts ?? []).some((artifact: Item) => !artifact.runId) ? h("option", { value: "__legacy__" }, "舊任務成果") : null)), run?.status && !["SUCCEEDED", "FAILED", "CANCELLED"].includes(run.status) ? h("p", { className: "notice" }, "成果尚待產生。") : summaryText ? h("pre", { className: "result-text" }, String(summaryText)) : run?.status || item.status === "SUCCEEDED" ? h("p", { className: "empty-copy" }, `此輪次（${statusLabels[run?.status ?? item.status] ?? run?.status ?? item.status}）沒有文字成果。可查看可用檔案。`) : storedResult !== null && storedResult !== undefined ? h("details", null, h("summary", null, "查看純文字成果"), h("pre", null, display(storedResult))) : h("p", { className: "empty-copy" }, "目前沒有文字成果。"),
+      runArtifacts.length ? h("ul", { className: "artifact-list" }, runArtifacts.slice().sort((a: Item, b: Item) => String(a.filename).localeCompare(String(b.filename)) || String(a.id).localeCompare(String(b.id))).map((artifact: Item) => h("li", { key: artifact.id }, h("strong", null, artifact.filename), h("small", null, ` · ${artifact.sizeBytes ?? 0} bytes · ${statusLabels[artifact.availability] ?? artifact.availability}`), artifact.availability === "AVAILABLE" && failedArtifact !== artifact.id ? h(React.Fragment, null, (artifact.previewKind || /^(text\/|application\/(json|.*markdown)|.*diff)/i.test(artifact.mediaType ?? "") ? h("button", { type: "button", "aria-expanded": preview?.artifact?.id === artifact.id, "aria-controls": "preview-panel", onClick: () => void openPreview(artifact) }, "預覽") : h("span", null, "此檔案類型可下載")), " ", h("a", { href: `/api/v2/artifacts/${encodeURIComponent(artifact.id)}/download`, download: artifact.filename }, "下載")) : h("span", null, ` · ${failedArtifact === artifact.id ? previewError || "檔案已過期或找不到" : artifact.availability === "EXPIRED" ? "檔案已過期" : artifact.availability === "PURGING" ? "檔案正在清除" : "檔案無法使用"} `, h("button", { type: "button", onClick: () => { setFailedArtifact(null); setPreviewError(""); void load(false).catch(setError); } }, "重新讀取成果"))))) : h("p", { className: "empty-copy" }, "此輪次沒有可用的輸出檔案。"),
+      preview ? h("section", { id: "preview-panel", className: "preview-panel", role: "region", "aria-label": "檔案預覽" }, h("div", { className: "card-title-row" }, h("h3", null, preview.artifact.filename), h("button", { type: "button", onClick: (event: React.MouseEvent<HTMLButtonElement>) => { previewController.current?.abort(); setPreview(null); setPreviewError(""); (document.querySelector(`[aria-controls="preview-panel"][aria-expanded="true"]`) as HTMLElement | null)?.focus(); } }, "關閉預覽")), preview.loading ? h(Loading) : previewError ? h("p", { className: "notice error", role: "alert" }, previewError, h("button", { type: "button", onClick: () => void openPreview(preview.artifact) }, "重試")) : h(React.Fragment, null, h("pre", null, preview.text), preview.truncated ? h("p", { className: "notice" }, "預覽已截斷；請下載完整檔案。") : null)) : null),
+    h("section", { className: "card" }, h("h2", null, "Hermes 投遞"), delivery.length ? delivery.map((entry: Item) => h("article", { className: "timeline", key: entry.eventId ?? entry.id ?? entry.state }, h("p", null, `傳輸：${entry.state === "DELIVERED" ? "已送達 Hermes" : statusLabels[entry.state] ?? entry.state} · Hermes 回執：${entry.replyState ?? "未提供"}`), entry.lastError ? h("p", { role: "alert" }, entry.lastError) : null, ["RETRY_WAIT", "ATTENTION"].includes(entry.state) && entry.eventId ? h("button", { type: "button", disabled: busy || Boolean(uncertain), onClick: () => void operation("delivery", entry.eventId) }, "重新投遞此事件") : null)) : h("p", null, "尚無 Hermes 投遞紀錄。")),
+    h("details", { className: "card" }, h("summary", null, "執行紀錄與技術資訊"), h("h3", null, "輸入檔"), (item.artifacts ?? []).filter((artifact: Item) => artifact.direction === "INPUT").length ? (item.artifacts ?? []).filter((artifact: Item) => artifact.direction === "INPUT").map((artifact: Item) => h("p", { key: artifact.id }, `${artifact.filename} · ${artifact.sizeBytes} bytes · 來源：輸入檔`)) : h("p", null, "沒有輸入檔。"), h("h3", null, "事件時間線"), h("div", { className: "timeline" }, (item.events ?? []).map((event: Item) => h("article", { key: event.eventId }, h(Status, { value: event.type }), h("span", null, time(event.createdAt)), h("p", null, display(event.payload))))), h("pre", null, JSON.stringify({ dispatch, execution: item.execution, attempts: item.attempts }, null, 2))),
   );
 }
 
 function Tasks({ refreshVersion }: { refreshVersion: number }) {
-  const [items, setItems] = useState<Item[] | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const initialQuery = typeof window === "undefined" ? new URLSearchParams() : new URLSearchParams(window.location.search);
-  const [filter, setFilter] = useState(initialQuery.get("status") ?? ""); const [search, setSearch] = useState(initialQuery.get("search") ?? ""); const [cursor, setCursor] = useState<string | null>(initialQuery.get("cursor")); const [page, setPage] = useState<Item | null>(null); const [selectedId, setSelectedId] = useState<string | null>(null);
-  useEffect(() => { const params = new URLSearchParams(); params.set("purpose", "USER"); params.set("limit", "50"); if (filter) params.set("status", filter); if (search) params.set("search", search); if (cursor) params.set("cursor", cursor); window.history.replaceState({}, "", `/tasks?${params}`); setItems(null); request(`/api/v2/tasks?${params}`).then((value) => { const nextItems = value.items ?? []; setItems(nextItems); setSelectedId((current) => current && nextItems.some((item: Item) => item.id === current) ? current : nextItems[0]?.id ?? null); setPage(value.page ?? null); }).catch(setError); }, [filter, search, cursor, refreshVersion]);
-  if (!items) return error ? h(ErrorPanel, { error }) : h(Loading);
-  const selected = items.find((item) => item.id === selectedId) ?? items[0];
-  const inspector = selected ? h("aside", { className: "inspector card" }, h("p", { className: "eyebrow" }, "TASK INSPECTOR"), h("h2", null, selected.title), h(Status, { value: selected.status }), h("div", { className: "inspector-facts" }, h("div", null, h("span", null, "執行裝置"), h("strong", null, display(selected.execution?.workerId ?? "自動選擇"))), h("div", null, h("span", null, "任務類型"), h("strong", null, display(selected.taskType))), h("div", null, h("span", null, "優先級"), h("strong", null, display(selected.priority))), h("div", null, h("span", null, "建立時間"), h("strong", null, time(selected.createdAt)))), h("div", { className: "inspector-divider" }), h("h3", null, "下一步"), h("p", null, selected.status === "FAILED" ? "檢視失敗原因並決定是否重新執行。" : selected.status === "SUCCEEDED" ? "查看成果與外部交付回執。" : "等待執行回報，必要時可進入詳情頁控制。"), h("a", { className: "button-link secondary full-action", href: `/tasks/${selected.id}` }, "開啟完整任務 →")) : h("aside", { className: "inspector card" }, h("p", { className: "empty-copy" }, "選取任務後查看執行詳情。"));
+  const readQuery = () => new URLSearchParams(window.location.search);
+  const [queryVersion, setQueryVersion] = useState(0); const params = readQuery();
+  const validStatus = (value: string) => ["", "QUEUED,ASSIGNED,RUNNING", "QUEUED", "ASSIGNED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"].includes(value) ? value : "";
+  const [filter, setFilter] = useState(validStatus(params.get("status") ?? "")); const [search, setSearch] = useState(params.get("search") ?? ""); const [draft, setDraft] = useState(params.get("search") ?? "");
+  const [sort, setSort] = useState(params.get("sort") === "finished_desc" && (params.get("status") ?? "").includes("SUCCEEDED") ? "finished_desc" : "created_desc"); const [cursor, setCursor] = useState(params.get("cursor"));
+  const [items, setItems] = useState<Item[] | null>(null); const [loadedKey, setLoadedKey] = useState(""); const [page, setPage] = useState<Item | null>(null); const [error, setError] = useState<unknown>(null); const [stale, setStale] = useState(false); const [observedAt, setObservedAt] = useState(""); const [previousCursors, setPreviousCursors] = useState<string[]>(() => window.history.state?.previousCursors ?? []);
+  const loadId = useRef(0); const searchInput = useRef<HTMLInputElement>(null); const restored = useRef(false); const queryKey = JSON.stringify([filter, search, sort, cursor]); const visibleItems = loadedKey === queryKey ? items : null; const visiblePage = loadedKey === queryKey ? page : null;
+  const commit = (next: { search?: string; status?: string; sort?: string; cursor?: string | null }, replace = false, historyStack = previousCursors) => {
+    const url = new URL(window.location.href); const q = url.searchParams;
+    const nextSearch = (next.search ?? search).trim(); const nextStatus = next.status ?? filter; const nextSort = next.sort ?? sort;
+    for (const key of ["purpose", "limit", "search", "status", "sort", "cursor"]) q.delete(key);
+    q.set("purpose", "USER"); q.set("limit", "50"); if (nextSearch) q.set("search", nextSearch); if (nextStatus) q.set("status", nextStatus); if (nextSort !== "created_desc") q.set("sort", nextSort); const nextCursor = next.cursor === undefined ? cursor : next.cursor; if (nextCursor) q.set("cursor", nextCursor);
+    const state = { ...(window.history.state ?? {}), taskList: true, previousCursors: next.cursor === null ? [] : historyStack };
+    window.history[replace ? "replaceState" : "pushState"](state, "", `${url.pathname}${url.search}${url.hash}`); setSearch(nextSearch); setDraft(nextSearch); setFilter(nextStatus); setSort(nextSort); setCursor(nextCursor ?? null); setStale(false); setQueryVersion((v) => v + 1);
+  };
+  useEffect(() => { const current = readQuery(); if (!validStatus(current.get("status") ?? "")) { current.delete("status"); const url = new URL(window.location.href); url.search = current.toString(); window.history.replaceState(window.history.state, "", url); } if (current.get("sort") === "finished_desc" && !(current.get("status") ?? "").includes("SUCCEEDED")) { current.delete("sort"); const url = new URL(window.location.href); url.search = current.toString(); window.history.replaceState(window.history.state, "", url); } const onPop = () => { const q = readQuery(); setSearch(q.get("search") ?? ""); setDraft(q.get("search") ?? ""); const status = q.get("status") ?? ""; setFilter(["QUEUED,ASSIGNED,RUNNING", "QUEUED", "ASSIGNED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED", ""].includes(status) ? status : ""); setSort(q.get("sort") === "finished_desc" && status.includes("SUCCEEDED") ? "finished_desc" : "created_desc"); setCursor(q.get("cursor")); setPreviousCursors(window.history.state?.previousCursors ?? []); setQueryVersion((v) => v + 1); }; window.addEventListener("popstate", onPop); window.addEventListener("control:navigate", onPop); return () => { window.removeEventListener("popstate", onPop); window.removeEventListener("control:navigate", onPop); }; }, []);
+  useEffect(() => { if (draft.trim() === search) return; const timer = window.setTimeout(() => commit({ search: draft, cursor: null }), 350); return () => window.clearTimeout(timer); }, [draft]);
+  useEffect(() => { if (!items || restored.current || !window.history.state?.taskList) return; restored.current = true; const state = window.history.state; requestAnimationFrame(() => { window.scrollTo(0, Number(state.scrollY ?? 0)); const focusTarget = document.getElementById(state.focusedId ?? "") ?? searchInput.current; focusTarget?.focus(); }); }, [items]);
+  useEffect(() => { const controller = new AbortController(); const id = ++loadId.current; const q = new URLSearchParams({ purpose: "USER", limit: "50" }); if (filter) q.set("status", filter); if (search) q.set("search", search); if (sort !== "created_desc") q.set("sort", sort); if (cursor) q.set("cursor", cursor);
+    if (loadedKey !== queryKey) setError(null);
+    request(`/api/v2/tasks?${q}`, { signal: controller.signal }).then((value) => { if (id !== loadId.current) return; setItems(value.items ?? []); setLoadedKey(queryKey); setPage(value.page ?? null); setObservedAt(value.observedAt ?? new Date().toISOString()); setError(null); setStale(false); }).catch((reason) => { if (controller.signal.aborted || id !== loadId.current) return; if ((reason as Item)?.code === "CURSOR_STALE") { setStale(true); setError(null); } else { setError(reason); } });
+    return () => controller.abort();
+  }, [filter, search, sort, cursor, refreshVersion, queryVersion]);
+  const clear = () => commit({ search: "", status: "", sort: "created_desc", cursor: null });
+  const taskLink = (item: Item) => `/tasks/${encodeURIComponent(item.id)}`;
+  const statuses = ["QUEUED", "ASSIGNED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"];
   return h(React.Fragment, null,
-    h("div", { className: "section-heading" }, h("div", null, h("p", { className: "eyebrow" }, "任務管理"), h("h1", null, "任務")), h("select", { value: filter, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => { setFilter(event.target.value); setCursor(null); } }, h("option", { value: "" }, "全部狀態"), ["QUEUED", "ASSIGNED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"].map((value) => h("option", { key: value, value }, statusLabels[value])))),
-    h("div", { className: "worker-toolbar" }, h("label", null, "搜尋任務", h("input", { value: search, onChange: (event: React.ChangeEvent<HTMLInputElement>) => { setSearch(event.target.value); setCursor(null); }, placeholder: "名稱、ID、來源或實際執行目標", "aria-label": "搜尋任務" })), h("button", { className: "secondary", type: "button", onClick: () => { setFilter(""); setSearch(""); setCursor(null); } }, "清除條件")),
-    items.length === 0 ? h("p", { className: "notice" }, search || filter ? "目前條件沒有符合的任務。" : "尚未建立正式任務。") : null,
-    h("div", { className: "task-layout" }, h("div", { className: "table-wrap" }, h("table", null,
-      h("thead", null, h("tr", null, ["任務", "狀態", "類型", "實際 Worker / 模型", "優先級", "建立時間"].map((header) => h("th", { key: header }, header)))),
-      h("tbody", null, items.map((item) => h("tr", { key: item.id, className: item.id === selected?.id ? "selected" : undefined, onClick: () => setSelectedId(item.id) }, h("td", null, h("a", { href: `/tasks/${item.id}` }, item.title), h("small", null, item.id)), h("td", null, h(Status, { value: item.status })), h("td", null, item.taskType), h("td", null, `${display(item.execution?.workerId ?? "auto")} / ${display(item.execution?.model?.name ?? "any")}`), h("td", null, item.priority), h("td", null, time(item.createdAt))))))), inspector),
-    h("div", { className: "actions" }, h("button", { className: "secondary", type: "button", disabled: !page?.nextCursor, onClick: () => setCursor(page?.nextCursor ?? null) }, "下一頁"), page?.hasMore ? h("small", null, "還有更多任務") : h("small", null, `${items.length} 筆`)),
+    h("div", { className: "section-heading" }, h("div", null, h("p", { className: "eyebrow" }, "任務管理"), h("h1", null, "任務")), h("label", null, "狀態", h("select", { value: filter, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => commit({ status: event.target.value, sort: event.target.value === "SUCCEEDED" ? sort : "created_desc", cursor: null }) }, h("option", { value: "" }, "全部狀態"), h("option", { value: "QUEUED,ASSIGNED,RUNNING" }, "進行中"), statuses.map((value) => h("option", { key: value, value }, statusLabels[value])))), filter.includes("SUCCEEDED") ? h("label", null, "排序", h("select", { value: sort, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => commit({ sort: event.target.value, cursor: null }) }, h("option", { value: "created_desc" }, "建立時間"), h("option", { value: "finished_desc" }, "完成時間"))) : null),
+    h("div", { className: "worker-toolbar" }, h("label", null, "搜尋任務", h("input", { ref: searchInput, value: draft, onChange: (event: React.ChangeEvent<HTMLInputElement>) => setDraft(event.target.value), onKeyDown: (event: React.KeyboardEvent<HTMLInputElement>) => { if (event.key === "Enter") { event.preventDefault(); commit({ search: draft, cursor: null }); } }, placeholder: "名稱、ID、來源或指定執行目標" })), h("button", { className: "secondary", type: "button", onClick: clear }, "清除條件"), h("button", { className: "secondary", type: "button", disabled: !visibleItems, onClick: () => setQueryVersion((v) => v + 1) }, "重新整理")),
+    error ? h("p", { className: "notice error", role: "alert" }, `更新失敗：${(error as Error).message} · 保留上次資料`) : null,
+    stale ? h("div", { className: "notice", role: "alert" }, "此頁游標已過期；目前仍保留原搜尋條件。", h("button", { type: "button", onClick: () => { setPreviousCursors([]); commit({ cursor: null }, true); } }, "帶著條件回第一頁")) : null,
+    !visibleItems ? (error ? h("p", { className: "notice error", role: "alert" }, `載入失敗：${(error as Error).message} `, h("button", { type: "button", onClick: () => setQueryVersion((v) => v + 1) }, "重試")) : h(Loading)) : visibleItems.length === 0 ? h("p", { className: "notice" }, search || filter ? "目前條件沒有符合的任務。" : "尚未建立正式任務；可從 Hermes 交辦工作。") : null,
+    visibleItems?.length ? h("p", { className: "empty-copy", role: "status" }, `本頁 ${visibleItems.length} 筆 · 資料更新 ${time(observedAt)}`) : null,
+    visibleItems?.length ? h("div", { className: "task-layout" }, h("div", { className: "task-results" }, visibleItems.map((item) => h("article", { className: "task-result card", key: item.id }, h("div", { className: "card-title-row" }, h("h2", null, h("a", { id: `task-${item.id}`, href: taskLink(item) }, item.title)), h(Status, { value: item.status })), h("p", null, `最後更新 ${time(item.updatedAt ?? item.createdAt)}`), h("small", null, item.id), h("p", null, `指定目標：${display(item.execution?.workerId ?? "自動分派")}`))))) : null,
+    h("div", { className: "actions" }, previousCursors.length ? h("button", { className: "secondary", type: "button", onClick: () => { const prev = previousCursors.at(-1)!; const stack = previousCursors.slice(0, -1); setPreviousCursors(stack); commit({ cursor: prev || null }, true, stack); } }, "上一頁") : cursor ? h("button", { className: "secondary", type: "button", onClick: clear }, "回第一頁") : null, h("button", { className: "secondary", type: "button", disabled: !visiblePage?.nextCursor || stale, onClick: () => { if (visiblePage?.nextCursor) { const stack = [...previousCursors, cursor ?? ""]; setPreviousCursors(stack); commit({ cursor: visiblePage.nextCursor }, false, stack); } } }, "下一頁"), h("small", null, visiblePage?.hasMore ? "還有更多任務" : `${visibleItems?.length ?? 0} 筆`)),
   );
 }
 
@@ -389,7 +482,7 @@ function MissionDetail({ id, refreshVersion }: { id: string; refreshVersion: num
   return h(React.Fragment, null, h(PageHeader, { eyebrow: "MISSION DETAIL", title: item.title, description: item.goal, action: h(Status, { value: run.phase ?? "UNKNOWN" }) }), h("div", { className: "actions" }, run.control !== "CANCEL_REQUESTED" && !["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase) ? h("button", { type: "button", disabled: busy, onClick: () => void control(run.control === "PAUSE_REQUESTED" ? "RESUME" : "PAUSE") }, run.control === "PAUSE_REQUESTED" ? "繼續" : "暫停") : null, !["COMPLETED", "FAILED", "CANCELLED"].includes(run.phase) ? h("button", { className: "danger", type: "button", disabled: busy, onClick: () => window.confirm("取消這個 Mission？") && void control("CANCEL") }, "取消 Mission") : null, h("a", { className: "button-link secondary", href: "/missions" }, "全部 Missions")), h("section", { className: "detail-grid" }, h("article", { className: "card" }, h("h2", null, "Run"), h(Details, { item: { missionRunId: run.id, runNumber: run.runNumber, phase: run.phase, control: run.control, planRevision: run.activePlanRevision, wait: run.waitSummary?.reason, authorityEpoch: run.authorityEpoch, startedAt: time(run.startedAt), finishedAt: time(run.finishedAt) } })), h("article", { className: "card" }, h("h2", null, "Acceptance"), h(Details, { item: { availability: results?.availability, acceptedSteps: results?.acceptance?.acceptedSteps, requiredSteps: results?.acceptance?.requiredSteps, finalManifest: results?.finalManifest, delivery: results?.delivery?.state } }))), h("section", { className: "card" }, h("div", { className: "section-heading" }, h("h2", null, "Plan / Steps"), h("span", null, `revision ${item.plan?.revision ?? "—"}`)), item.plan ? h("div", { className: "mission-steps" }, (item.steps ?? []).map((step: Item) => h("article", { className: "mission-step", key: step.id }, h("div", { className: "card-title-row" }, h("strong", null, step.key), h(Status, { value: step.state })), h("p", null, `${step.kind} · ${step.member?.displayName ?? step.member?.id ?? "—"}`), step.waitReason ? h("small", null, `等待：${step.waitReason}`) : null, step.failure ? h("pre", null, display(step.failure)) : null))) : h("p", { className: "notice" }, "等待 Hermes plan。")), h("section", { className: "card" }, h("h2", null, "Commands"), commands.length ? commands.map((command) => h("article", { className: "timeline", key: command.id }, h("div", { className: "card-title-row" }, h("strong", null, command.kind), h(Status, { value: command.transportState })), h("p", null, `${command.processingState} · attempts ${command.deliveryAttempts}/${command.brainAttempts} · ${command.lastError ?? "—"}`), command.transportState === "ATTENTION" && command.processingState === "NOT_STARTED" ? h("button", { type: "button", disabled: busy, onClick: () => void retryCommand(command) }, "重試這個 command") : null)) : h("p", { className: "notice" }, "尚無 command。")), h("section", { className: "card" }, h("h2", null, "Timeline"), h("div", { className: "timeline" }, (item.events ?? []).map((event: Item) => h("article", { key: event.eventId }, h(Status, { value: event.type }), h("span", null, time(event.createdAt)), h("p", null, display(event.payload))))), h("p", null, h("a", { href: `/api/v2/missions/${encodeURIComponent(id)}/results` }, "開啟 results API"))));
 }
 
-function currentPath(): string { return typeof window === "undefined" ? "/" : window.location.pathname; }
+function currentPath(): string { return typeof window === "undefined" ? "/" : `${window.location.pathname}${window.location.search}${window.location.hash}`; }
 
 export function App({ initialPath = currentPath() }: { initialPath?: string }) {
   const [path, setPath] = useState(initialPath);
@@ -398,19 +491,32 @@ export function App({ initialPath = currentPath() }: { initialPath?: string }) {
     const onPopState = () => setPath(currentPath());
     const onClick = (event: MouseEvent) => {
       const target = (event.target as HTMLElement).closest("a");
-      if (target?.origin === window.location.origin && target.getAttribute("target") !== "_blank") {
-        event.preventDefault();
-        window.history.pushState({}, "", target.href);
-        setPath(currentPath());
+      if (!target || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || target.hasAttribute("download")) return;
+      const destination = new URL(target.href, window.location.href); const current = new URL(window.location.href);
+      if (destination.origin !== current.origin || !["", "_self"].includes(target.getAttribute("target") ?? "") || (destination.pathname === current.pathname && destination.search === current.search)) return;
+      const supported = /^\/(?:|tasks(?:\/[^/]+)?|attention(?:\/[^/]+)?|workers(?:\/new|\/[^/]+)?|office(?:\/members)?|missions(?:\/new|\/[^/]+)?|skills|goals|routines|browser-sessions|computers|models|systems|settings)(?:\/)?$/.test(destination.pathname);
+      if (!supported) return;
+      event.preventDefault();
+      const state = { ...(window.history.state ?? {}) } as Item;
+      if (/^\/tasks\/[^/]+/.test(destination.pathname) && current.pathname === "/tasks") {
+        const listUrl = `${current.pathname}${current.search}${current.hash}`;
+        const focused = target.id || undefined;
+        const listState = { ...state, taskList: true, listUrl, scrollY: window.scrollY, focusedId: focused, previousCursors: state.previousCursors ?? [] };
+        window.history.replaceState(listState, "", current.href);
+        Object.assign(state, listState, { returnTo: listUrl });
       }
+      window.history.pushState(state, "", destination.href);
+      setPath(currentPath());
+      window.dispatchEvent(new PopStateEvent("popstate")); window.dispatchEvent(new Event("control:navigate"));
     };
     window.addEventListener("popstate", onPopState);
     document.addEventListener("click", onClick);
     return () => { window.removeEventListener("popstate", onPopState); document.removeEventListener("click", onClick); };
   }, []);
   const content = useMemo(() => {
-    const parts = path.split("/").filter(Boolean);
-    if (parts[0] === "tasks" && parts[1]) return h(TaskDetail, { id: parts[1], refreshVersion });
+    const route = new URL(path, typeof window === "undefined" ? "http://localhost" : window.location.origin);
+    const parts = route.pathname.split("/").filter(Boolean);
+    if (parts[0] === "tasks" && parts[1]) return h(TaskDetail, { key: parts[1], id: parts[1], refreshVersion });
     if (parts[0] === "tasks") return h(Tasks, { refreshVersion });
     if (parts[0] === "office" && parts[1] === "members") return h(OfficeMembers, { refreshVersion });
     if (parts[0] === "office") return h(OfficePage, { refreshVersion });
@@ -428,5 +534,5 @@ export function App({ initialPath = currentPath() }: { initialPath?: string }) {
     if (parts[0] === "settings") return h(Settings, { refreshVersion });
     return h(Home, { refreshVersion });
   }, [path, refreshVersion]);
-  return h(Layout, { path, refresh, children: content });
+  return h(Layout, { path: new URL(path, typeof window === "undefined" ? "http://localhost" : window.location.origin).pathname, refresh, children: content });
 }

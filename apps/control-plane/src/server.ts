@@ -492,16 +492,39 @@ export function createControlPlaneServer(options: Options) {
         if (method === "PATCH" && parts.length === 3) { const expected = request.headers["if-match"]?.toString().match(/settings-(\d+)/)?.[1]; const patched = options.settings.patch(await bodyJson(request), Date.now(), expected === undefined ? undefined : Number(expected)) as Row; response.setHeader("etag", `\"settings-${patched.version}\"`); return writeJson(response, 200, { ...(patched.values as Row), ...patched }), true; }
       }
       if (parts[2] === "dashboard" && method === "GET") {
-        const since = Date.now() - 86_400_000;
+        const now = Date.now(); const since = now - 86_400_000; const observedAt = new Date(now).toISOString();
         const recent = options.tasks.listPage({ purpose: "USER", sort: "created_desc", limit: 6 });
         const latest = options.tasks.listPage({ purpose: "USER", sort: "finished_desc", limit: 6 });
+        const successful = options.tasks.listPage({ purpose: "USER", status: "SUCCEEDED", sort: "finished_desc", limit: 5 });
         const active = options.tasks.summary({ status: "QUEUED,ASSIGNED,RUNNING", purpose: "USER" });
+        const activeItems = options.tasks.listPage({ purpose: "USER", status: "QUEUED,ASSIGNED,RUNNING", sort: "created_desc", limit: 5 });
+        const completedLast24h = options.tasks.summary({ purpose: "USER", status: "SUCCEEDED", finishedFrom: since, finishedTo: now }).total;
+        const stalledRows = options.db.all<Row>(`SELECT t.id, t.title, d.primary_reason AS primaryReason,
+          CASE WHEN r.created_at IS NOT NULL THEN MAX(d.blocked_since, r.created_at) ELSE d.blocked_since END AS blockedSince
+          FROM task_dispatch_state d JOIN tasks t ON t.id = d.task_id
+          LEFT JOIN task_runs r ON r.id = d.run_id AND r.task_id = t.id
+          WHERE t.purpose = 'USER' AND (t.archived_at IS NULL OR t.archived_at = 0) AND t.status = 'QUEUED'
+            AND d.run_id IS t.current_run_id AND d.primary_reason IS NOT NULL AND d.blocked_since IS NOT NULL
+            AND (CASE WHEN r.created_at IS NOT NULL THEN MAX(d.blocked_since, r.created_at) ELSE d.blocked_since END) <= ?
+          ORDER BY blockedSince ASC, t.id ASC LIMIT 5`, since).map((row) => ({ id: row.id, title: row.title, primaryReason: row.primaryReason, blockedSince: new Date(Number(row.blockedSince)).toISOString() }));
         const attention = options.db.all<Row>("SELECT task_id AS taskId, primary_reason AS primaryReason, blocked_since AS blockedSince, evaluated_at AS evaluatedAt FROM task_dispatch_state WHERE blocked_since IS NOT NULL AND blocked_since <= ? ORDER BY blocked_since LIMIT 50", since);
-        const values = options.settings.get(); const systems = projectSystemEntries(options.health.list(Boolean(options.isReady?.() ?? true)), values); return writeJson(response, 200, { attention: { items: attention, observedAt: new Date().toISOString() }, running: { items: (active.countsByStatus as Row).RUNNING ?? 0, observedAt: active.observedAt }, latestResults: { items: latest.items, observedAt: new Date().toISOString() }, recentTasks: { items: recent.items, observedAt: recent.observedAt }, summary24h: { ...options.tasks.summary({ purpose: "USER", createdFrom: since }), observedAt: new Date().toISOString() }, systems: { items: systems, observedAt: new Date().toISOString() } }), true;
+        const values = options.settings.get(); const systems = projectSystemEntries(options.health.list(Boolean(options.isReady?.() ?? true)), values);
+        return writeJson(response, 200, {
+          attention: { items: attention, observedAt }, running: { items: (active.countsByStatus as Row).RUNNING ?? 0, observedAt },
+          latestResults: { items: latest.items, observedAt }, recentTasks: { items: recent.items, observedAt },
+          summary24h: { ...options.tasks.summary({ purpose: "USER", createdFrom: since }), observedAt }, systems: { items: systems, observedAt },
+          workOverview: {
+            observedAt,
+            active: { total: active.total, items: activeItems.items.map((item: Row) => ({ id: item.id, title: item.title, status: item.status, updatedAt: item.updatedAt })) },
+            stalled: { items: stalledRows },
+            recentResults: { items: successful.items.map((item: Row) => ({ id: item.id, title: item.title, finishedAt: item.finishedAt })) },
+            completedLast24h,
+          },
+        }), true;
       }
       if (parts[2] === "artifacts" && parts[3]) {
         const artifact = options.db.one<Row>("SELECT * FROM artifacts WHERE id = ?", parts[3]); if (!artifact) throw new Error("ARTIFACT_NOT_FOUND");
-        if (parts[4] === "preview" && method === "GET") { if (["EXPIRED", "PURGING"].includes(String(artifact.storage_state ?? "AVAILABLE"))) throw new Error("ARTIFACT_EXPIRED"); if (!options.artifacts.exists(artifact.storage_path)) throw new Error("ARTIFACT_MISSING"); const mediaType = String(artifact.media_type ?? ""); if (!(mediaType.startsWith("text/") || mediaType.includes("json") || mediaType.includes("markdown") || mediaType.includes("diff"))) throw new Error("PREVIEW_UNSUPPORTED"); const bytes = options.artifacts.read(artifact.storage_path); const limit = 256 * 1024; const text = bytes.subarray(0, limit).toString("utf8"); return writeJson(response, 200, { id: artifact.id, text, truncated: bytes.byteLength > limit, downloadUrl: `/api/v2/artifacts/${encodeURIComponent(String(artifact.id))}/download` }), true; }
+        if (parts[4] === "preview" && method === "GET") { const observation = options.db.one<Row>("SELECT expires_at FROM computer_observations WHERE artifact_id = ?", artifact.id); if (observation && Number(observation.expires_at) <= Date.now()) throw new Error("ARTIFACT_EXPIRED"); if (["EXPIRED", "PURGING"].includes(String(artifact.storage_state ?? "AVAILABLE"))) throw new Error("ARTIFACT_EXPIRED"); if (!options.artifacts.exists(artifact.storage_path)) throw new Error("ARTIFACT_MISSING"); const mediaType = String(artifact.media_type ?? ""); if (!(mediaType.startsWith("text/") || mediaType.includes("json") || mediaType.includes("markdown") || mediaType.includes("diff"))) throw new Error("PREVIEW_UNSUPPORTED"); const bytes = options.artifacts.read(artifact.storage_path); const limit = 256 * 1024; const text = bytes.subarray(0, limit).toString("utf8"); return writeJson(response, 200, { id: artifact.id, text, truncated: bytes.byteLength > limit, downloadUrl: `/api/v2/artifacts/${encodeURIComponent(String(artifact.id))}/download` }), true; }
         if (parts[4] === "download" && method === "GET") { const observation = options.db.one<Row>("SELECT expires_at FROM computer_observations WHERE artifact_id = ?", artifact.id); if (observation && Number(observation.expires_at) <= Date.now()) throw new Error("ARTIFACT_EXPIRED"); if (["EXPIRED", "PURGING"].includes(String(artifact.storage_state ?? "AVAILABLE"))) throw new Error("ARTIFACT_EXPIRED"); if (!options.artifacts.exists(artifact.storage_path)) throw new Error("ARTIFACT_MISSING"); response.writeHead(200, { "content-type": artifact.media_type ?? "application/octet-stream", "content-length": artifact.size_bytes, "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(String(artifact.display_filename ?? artifact.filename))}`, "cache-control": "no-store" }); options.artifacts.stream(artifact.storage_path).pipe(response); return true; }
         if (method === "GET" && parts.length === 4) return writeJson(response, 200, { id: artifact.id, filename: artifact.display_filename ?? artifact.filename, mediaType: artifact.media_type, sizeBytes: artifact.size_bytes, sha256: artifact.sha256, previewKind: artifact.preview_kind ?? null, availability: artifact.storage_state ?? "AVAILABLE", downloadUrl: `/api/v2/artifacts/${encodeURIComponent(String(artifact.id))}/download` }), true;
       }
