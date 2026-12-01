@@ -59,3 +59,12 @@
 - 操作計時目標仍需由使用者或研究者以固定案例實測；目前工作樹不是正式環境，未驗證真實 Hermes 回執、正式資料規模或部署狀態。
 
 [詳細設計與驗收矩陣](./control-web-usability-next-round-detailed-design.md) · [現有操作手冊](./personal-ai-control-plane-user-guide.md) · [待處理中心實作狀態](./attention-center-implementation-status.md)
+
+## 2026-12-02 Production release verification
+
+- Source commit: `655767acf92c3c3bdab5715887753b37ee8e80ea`; CI run [46769187973](https://github.com/cuweiwei/PersonalAiControlPlane/actions/runs/46769187973) passed check, typecheck, tests, web build, Windows installer parsing, and image publication.
+- Immutable image: `ghcr.io/cuweiwei/personal-ai-control-plane@sha256:d5ebe1c52951bd638bd7d2bd7a1d2af84a768c75a73e93ca4956abdb90e8daeb`; production Compose pin commit: `2599812853ff22e68a06ac1b66420d98940e2ff9`; staged Compose SHA-256: `6e39e7359962aa406ea548d7abdb772a55df9995a77b67c387abc88f1e123ff0`.
+- `/usr/local/bin/deployment PersonalAiControlPlane validate`, `deploy`, and `status` succeeded. Runtime RepoDigest matched the pin, OCI revision matched the source commit, and the service reported `running/healthy` with restart count 0.
+- Post-deploy read-only smoke: `/healthz`, `/readyz`, `/api/v2/dashboard`, `/tasks`, and task detail returned 200. Dashboard retained all six legacy fields and exposed `workOverview`; `/tasks` served the new hashed JS/CSS assets. One existing SUCCEEDED task detail returned its current run and result. No production task or Mission was created or changed.
+- Before deployment, RUNNING and ASSIGNED task counts and active Mission count were all 0. No schema migration was added; the existing `/data` bind was retained. Gateway preserved the previous Compose at `/volume1/docker/PersonalAiControlPlane/backups/docker-compose.20261202-072530.yml`; previous image digest was `sha256:6387c05891bdaffd817565a175ef30ab431c4a9d437accecdd6296101af1d794`.
+- A clean release checkout passed `npm run check`, `npm run typecheck`, `npm test` (119 pass, 0 fail, 1 optional skip because `HERMES_SOURCE_ROOT` was not configured), and `npm run build:web`. Separate Chromium review passed all 12 assertions at 1440 px and 390 px. The build retains the existing >500 kB Office scene chunk warning.
