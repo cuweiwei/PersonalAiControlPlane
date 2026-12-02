@@ -2,9 +2,14 @@ import type { ControlPlaneDatabase } from "../db/database.ts";
 import type { OfficeActivity, OfficeBindingStatus, OfficeSceneData, OfficeSceneMember, OfficeSceneMission } from "../../../../packages/contracts/src/office-scene.ts";
 
 type Row = Record<string, any>;
+type WorkerActivity = { activity: OfficeActivity; runtime?: string; taskType?: string };
+type WorkerTool = { name: string; runtime?: string; capabilities: Row[]; models: string[] };
 const parse = (value: unknown): Row => { try { return JSON.parse(String(value ?? "{}")); } catch { return {}; } };
 const activity = (state: OfficeActivity["state"], reason: string): OfficeActivity => ({ state, reason, activeCount: 0 });
 const priority: Record<OfficeActivity["state"], number> = { UNKNOWN: 9, ERROR: 8, WORKING: 7, PLANNING: 7, REVIEWING: 7, DELIVERING: 6, WAITING: 5, OFFLINE: 4, IDLE: 0 };
+const toolNames: Record<string, string> = { ollama: "Ollama", opencode: "OpenCode", omlx: "oMLX", lmstudio: "LM Studio", codex: "Codex", python: "Python", "cua-driver": "Computer Use", "computer.use": "Computer Use", command: "Command" };
+const ready = (row: Row) => row.status === "READY" || row.status === "HEALTHY";
+const runtimeId = (value: unknown) => typeof value === "string" && value !== "" && value !== "auto" ? value : undefined;
 
 /** Only current runs / active plans / current attempts contribute to the scene. */
 export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, members: Row[], enabled: boolean, hermesConfigured: boolean, now = Date.now()): OfficeSceneData {
@@ -23,11 +28,14 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
   const board = { todo: 0, active: 0, attention: 0, completed: 0, closed: 0, results: 0 };
   for (const m of missions) { board[m.bucket]++; if (m.hasResult) board.results++; }
   const workers = db.all<Row>(`SELECT id, name, status, enabled, drain, max_concurrency, last_heartbeat_at, last_connected_at,
-    (SELECT COUNT(*) FROM task_attempts a WHERE a.worker_id = workers.id AND a.occupancy IN ('RESERVED', 'RELEASING', 'UNKNOWN')) AS occupied FROM workers WHERE removed_at IS NULL`);
-  const capabilities = db.all<Row>("SELECT worker_id, capability, runtime, status FROM worker_capabilities WHERE superseded_at IS NULL AND grant_status NOT IN ('REVOKED', 'REQUIRES_REVIEW')");
+    (SELECT COUNT(*) FROM task_attempts a WHERE a.worker_id = workers.id AND a.occupancy IN ('RESERVED', 'RUNNING', 'RELEASING', 'UNKNOWN')) AS occupied
+    FROM workers WHERE removed_at IS NULL ORDER BY name COLLATE NOCASE, id`);
+  const reported = db.all<Row>("SELECT worker_id, capability, runtime, status, grant_status, evidence_state, verification_expires_at, superseded_at FROM worker_capabilities ORDER BY runtime, capability");
+  const capabilities = reported.filter((capability) => capability.superseded_at == null && !["REVOKED", "REQUIRES_REVIEW"].includes(capability.grant_status));
   const models = db.all<Row>("SELECT worker_id, runtime, model_id, status, present FROM worker_models");
   const preferences = db.all<Row>("SELECT worker_id, mode, pause_id, pause_until, pause_indefinite FROM worker_preferences");
   const workerFresh = (w: Row) => w.status === "ONLINE" && Boolean(w.enabled) && now - Number(w.last_heartbeat_at ?? w.last_connected_at ?? 0) < Number(process.env.PAI_WORKER_OFFLINE_SECONDS ?? 90) * 1000;
+  const workerPaused = (id: string) => preferences.some((p) => p.worker_id === id && (p.mode !== "NORMAL" || p.pause_id && (p.pause_indefinite || p.pause_until > now)));
   const bindingObservation = (binding: Row, worker: Row | undefined): Pick<OfficeActivity, "configured" | "observed"> => {
     const workerId = binding.worker_id ?? binding.workerId;
     const modelId = binding.model_id ?? binding.modelId;
@@ -65,7 +73,7 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
     if (!isWorkerSelector) return activity("WAITING", "尚未綁定執行資源");
     const candidates = workers.filter((w) => !workerId || w.id === workerId);
     const online = candidates.filter(workerFresh);
-    const available = online.find((w) => !w.drain && w.occupied < w.max_concurrency && !preferences.some((p) => p.worker_id === w.id && (p.mode !== "NORMAL" || p.pause_id && (p.pause_indefinite || p.pause_until > now))) &&
+    const available = online.find((w) => !w.drain && w.occupied < w.max_concurrency && !workerPaused(w.id) &&
       capabilities.some((cap) => cap.worker_id === w.id && ["READY", "HEALTHY"].includes(cap.status) && (!runtime || cap.runtime === runtime)) &&
       (binding.capabilities ?? []).every((c: string) => capabilities.some((cap) => cap.worker_id === w.id && cap.capability === c && ["READY", "HEALTHY"].includes(cap.status) && (!runtime || cap.runtime === runtime))) &&
       (!modelId || models.some((m) => m.worker_id === w.id && m.model_id === modelId && m.present && m.status === "READY" && (!runtime || m.runtime === runtime))));
@@ -82,9 +90,14 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
     return { ...result, ...bindingObservation(binding, worker), bindingStatus: status, workerId: worker?.id, workerName: worker?.name, runtime: binding.runtime, model: modelId };
   };
   const byMember = new Map<string, OfficeActivity[]>();
-  const byWorker = new Map<string, OfficeActivity[]>();
+  const byWorker = new Map<string, WorkerActivity[]>();
+  const recordWorkerActivity = (workerId: string, activity: OfficeActivity, runtime?: string, taskType?: string) => {
+    const list = byWorker.get(workerId) ?? [];
+    list.push({ activity, runtime, taskType });
+    byWorker.set(workerId, list);
+  };
   const steps = db.all<Row>(`SELECT s.*, m.id AS mission_id, m.title AS mission_title, r.control, e.state AS execution_state, e.task_id,
-    t.status AS task_status, a.status AS attempt_status, a.worker_id, a.resolved_execution_json,
+    t.status AS task_status, t.task_type, a.status AS attempt_status, a.worker_id, a.resolved_execution_json,
     c.processing_state, c.transport_state, c.last_error, ca.state AS brain_state, ca.deadline_at AS brain_deadline
     FROM missions m JOIN mission_runs r ON r.id = m.current_mission_run_id
     JOIN mission_plans p ON p.mission_run_id = r.id AND p.revision = r.active_plan_revision
@@ -107,26 +120,24 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
     const resolved = parse(s.resolved_execution_json); const binding = snapshot.binding ?? {};
     current = { ...current, missionId: s.mission_id, missionTitle: s.mission_title, taskId: s.task_id ?? undefined, stepKey: s.step_key, workerId: s.worker_id ?? binding.worker_id, workerName: workers.find((w) => w.id === s.worker_id)?.name, runtime: resolved.runtime ?? binding.runtime, model: resolved.model?.name ?? resolved.modelId ?? resolved.model_id ?? binding.model_id ?? binding.modelId, activeCount: ["WORKING", "REVIEWING"].includes(current.state) ? 1 : 0 };
     const list = byMember.get(snapshot.memberId) ?? []; list.push(current); byMember.set(snapshot.memberId, list);
-    if (typeof s.worker_id === "string") { const workerList = byWorker.get(s.worker_id) ?? []; workerList.push(current); byWorker.set(s.worker_id, workerList); }
+    if (typeof s.worker_id === "string") recordWorkerActivity(s.worker_id, current, runtimeId(resolved.runtime), s.task_type);
   }
-  // Platform v2 standalone Tasks are execution facts too. Project them onto the
-  // physical Worker seat without inventing a Mission/role binding.
-  const platformTasks = db.all<Row>(`SELECT t.id, t.title, t.status, t.execution_certainty, t.waiting_reason, t.current_attempt_id,
+  const standaloneTasks = db.all<Row>(`SELECT t.id, t.title, t.task_type, t.status, t.execution_certainty, t.waiting_reason,
     a.worker_id, a.status AS attempt_status, a.occupancy, a.resolved_execution_json
     FROM tasks t LEFT JOIN task_attempts a ON a.id = t.current_attempt_id
-    WHERE t.execution_semantics = 'platform_v2' AND t.owner_kind = 'STANDALONE'
-      AND t.status IN ('ASSIGNED', 'RUNNING') AND (t.archived_at IS NULL OR t.archived_at = 0)`);
-  for (const task of platformTasks) {
-    const workerId = task.worker_id ?? parse(task.resolved_execution_json).workerId ?? parse(task.resolved_execution_json).worker_id;
-    if (typeof workerId !== "string") continue;
-    const current = task.execution_certainty === "UNKNOWN" || task.occupancy === "UNKNOWN"
+    WHERE t.owner_kind = 'STANDALONE' AND t.status IN ('ASSIGNED', 'RUNNING') AND (t.archived_at IS NULL OR t.archived_at = 0)`);
+  const workersById = new Map(workers.map((worker) => [worker.id, worker]));
+  for (const task of standaloneTasks) {
+    if (typeof task.worker_id !== "string") continue;
+    const worker = workersById.get(task.worker_id);
+    const resolved = parse(task.resolved_execution_json);
+    const runtime = runtimeId(resolved.runtime);
+    const current = recovery || task.execution_certainty === "UNKNOWN" || task.occupancy === "UNKNOWN" || task.attempt_status === "RUNNING" && !workerFresh(worker ?? {})
       ? activity("UNKNOWN", task.waiting_reason ?? "執行狀態待對帳")
       : task.attempt_status === "RUNNING" && task.status === "RUNNING"
-        ? activity("WORKING", "平台 Task 已回報開始執行")
-        : activity("WAITING", "平台 Task 已派送，等待 Worker 開始");
-    const workerList = byWorker.get(workerId) ?? [];
-    workerList.push({ ...current, taskId: task.id, taskTitle: task.title, workerId, runtime: parse(task.resolved_execution_json).runtime ?? null, activeCount: current.state === "WORKING" ? 1 : 0 });
-    byWorker.set(workerId, workerList);
+        ? activity("WORKING", "Worker 已回報開始執行")
+        : activity("WAITING", "任務已派送，等待 Worker 開始");
+    recordWorkerActivity(task.worker_id, { ...current, taskId: task.id, taskTitle: task.title, workerId: task.worker_id, workerName: worker?.name, runtime, model: resolved.model?.name, activeCount: current.state === "WORKING" ? 1 : 0 }, runtime, task.task_type);
   }
   const commandActivities: OfficeActivity[] = [];
   const commands = db.all<Row>(`SELECT c.*, m.id AS mission_id, m.title AS mission_title, d.state AS delivery_state, ca.state AS brain_state, ca.deadline_at AS brain_deadline FROM mission_commands c
@@ -155,7 +166,47 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
   });
   const boundWorkerIds = new Set(members.map((member) => member.binding?.worker_id ?? member.binding?.workerId).filter((id): id is string => typeof id === "string"));
   for (const worker of workers) {
-    if (boundWorkerIds.has(worker.id)) continue;
+    const work = byWorker.get(worker.id) ?? [];
+    const workerModels = models.filter((model) => model.worker_id === worker.id);
+    const tools = new Map<string, WorkerTool>();
+    for (const cap of reported.filter((capability) => capability.worker_id === worker.id)) {
+      const runtime = runtimeId(cap.runtime);
+      if (cap.capability === "generic") continue;
+      const runtimeModels = workerModels.filter((model) => runtime && model.runtime === runtime);
+      // The Worker probes common local model servers even on machines where they are not installed.
+      if (cap.capability === "llm.inference" && cap.status === "UNAVAILABLE" && !runtimeModels.length && !work.some((item) => runtime && item.runtime === runtime)) continue;
+      const key = runtime ? `runtime:${runtime}` : `capability:${cap.capability}`;
+      const name = runtime ?? String(cap.capability);
+      const tool = tools.get(key) ?? { name: Object.hasOwn(toolNames, name) ? toolNames[name] : name, runtime, capabilities: [], models: [...new Set(runtimeModels.filter((model) => model.present).map((model) => String(model.model_id)))].sort() };
+      tool.capabilities.push(cap);
+      tools.set(key, tool);
+    }
+    for (const [key, tool] of tools) {
+      const capabilityIds = [...new Set(tool.capabilities.map((cap) => String(cap.capability)))];
+      const matching = work.filter(({ runtime, taskType }) => runtime ? runtime === tool.runtime : !tool.runtime && taskType && capabilityIds.includes(taskType));
+      const readyCapabilities = tool.capabilities.filter(ready);
+      const authorized = readyCapabilities.some((cap) => cap.superseded_at == null && cap.grant_status === "GRANTED" && cap.evidence_state === "VERIFIED" &&
+        (cap.verification_expires_at == null || Number(cap.verification_expires_at) > now) &&
+        (cap.capability !== "llm.inference" || workerModels.some((model) => model.runtime === tool.runtime && model.present && model.status === "READY")));
+      let fallback = activity("IDLE", "工具可用，等待派工");
+      if (recovery) fallback = activity("UNKNOWN", "復原對帳中，暫停新派工");
+      else if (!workerFresh(worker)) fallback = activity("OFFLINE", worker.enabled ? "Worker 離線或心跳已過期" : "Worker 已停用");
+      else if (!enabled) fallback = activity("WAITING", "辦公室尚未啟用");
+      else if (!readyCapabilities.length) fallback = activity("WAITING", "工具目前無法使用，請確認執行器或本機服務已啟動");
+      else if (!authorized) fallback = activity("WAITING", "等待工具授權、能力驗證或可用模型");
+      else if (worker.drain || workerPaused(worker.id)) fallback = activity("WAITING", "Worker 目前暫停或限制接案");
+      else if (worker.occupied >= worker.max_concurrency) fallback = activity("WAITING", "等待這台 Worker 釋出執行槽");
+      const id = `tool:${worker.id}:${key}`;
+      const binding = { kind: "WORKER_SELECTOR", worker_id: worker.id, runtime: tool.runtime, capabilities: capabilityIds };
+      const current = choose(matching.map((item) => item.activity), fallback);
+      sceneMembers.push({
+        id, displayName: tool.name, seatKey: id, kind: "TOOL", role: { name: "AI 工具" }, binding,
+        maxConcurrency: Math.max(1, Number(worker.max_concurrency ?? 1)),
+        tool: { workerId: worker.id, workerName: worker.name, runtime: tool.runtime, capabilities: capabilityIds, models: tool.models },
+        activity: { ...current, workerId: worker.id, workerName: worker.name, runtime: tool.runtime },
+      });
+    }
+    if (tools.size || boundWorkerIds.has(worker.id)) continue;
     const binding = { kind: "WORKER_SELECTOR", worker_id: worker.id };
     sceneMembers.push({
       id: `worker:${worker.id}`,
@@ -165,7 +216,7 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
       role: { name: "Worker" },
       binding,
       maxConcurrency: Math.max(1, Number(worker.max_concurrency ?? 1)),
-      activity: choose(byWorker.get(worker.id) ?? [], defaultActivity(binding)),
+      activity: choose(work.map((item) => item.activity), defaultActivity(binding)),
     });
   }
   const recentEvents = db.all<Row>(`SELECT e.event_id, e.type, e.mission_id, e.created_at, m.title FROM mission_events e JOIN missions m ON m.id = e.mission_id WHERE e.office_id = ? AND m.archived_at IS NULL ORDER BY e.seq DESC LIMIT 12`, officeId)

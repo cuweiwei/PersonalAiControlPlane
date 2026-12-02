@@ -346,11 +346,11 @@ export function createOfficeScene(host: HTMLElement, onSelect: (selection: Offic
       } else { ctx.fillStyle = "#a5b4ab"; ctx.font = "22px system-ui"; ctx.fillText(status.verb, 24, 150, 462); }
     }); material.color.set("#ffffff"); material.needsUpdate = true;
   }
-  const updateActor = (a: Actor, name: string, role: string, work: OfficeActivity) => {
+  const updateActor = (a: Actor, name: string, role: string, work: OfficeActivity, isTool: boolean) => {
     const state = stale ? "UNKNOWN" : work.state;
     if (a.state !== state) { a.state = state; a.changed = elapsed; drawScreen(a); }
     a.direction = state === "DELIVERING" ? 1 : a.distance > 0 && !["UNKNOWN", "ERROR", "OFFLINE"].includes(state) && (state !== "WAITING" || !work.missionId) ? -1 : 0;
-    a.group.visible = state !== "OFFLINE";
+    a.group.visible = isTool || state !== "OFFLINE";
     const status = statePresentation[state];
     const sig = JSON.stringify([name, role, state, work.workerName, work.model, work.runtime]);
     if (a.signature !== sig) {
@@ -358,7 +358,7 @@ export function createOfficeScene(host: HTMLElement, onSelect: (selection: Offic
       const dot = document.createElement("i"); dot.style.background = status.color;
       const title = document.createElement("strong"); title.textContent = name;
       const stateText = document.createElement("span"); stateText.textContent = status.label; stateText.style.color = status.color;
-      const sub = document.createElement("small"); sub.textContent = [work.workerName ?? role, work.model ?? work.runtime].filter(Boolean).join(" · ");
+      const sub = document.createElement("small"); sub.textContent = [work.workerName ?? role, work.model ?? (!isTool ? work.runtime : undefined)].filter(Boolean).join(" · ");
       a.label.append(dot, title, stateText, sub); a.label.setAttribute("aria-label", `${name}，${status.label}，${sub.textContent}`);
     }
     const selected = selection === `member:${a.id}` || selection === "orchestrator" && a.manager;
@@ -378,7 +378,7 @@ export function createOfficeScene(host: HTMLElement, onSelect: (selection: Offic
     }
     for (const a of actors.values()) {
       const member = data.members.find((m) => m.id === a.id);
-      updateActor(a, member?.displayName ?? "Hermes", member?.role.name ?? "Orchestrator", member?.activity ?? data.orchestrator);
+      updateActor(a, member?.displayName ?? "Hermes", member?.role.name ?? "Orchestrator", member?.activity ?? data.orchestrator, member?.kind === "TOOL");
     }
     const signature = JSON.stringify([data.board, data.missions.slice(0, 12).map((m) => [m.title, m.bucket]), isStale]);
     if (signature !== boardSignature) {

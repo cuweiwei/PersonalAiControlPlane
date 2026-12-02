@@ -66,18 +66,66 @@ test("Office availability respects heartbeat, paused intake, drain and capabilit
   } finally { f.close(); }
 });
 
-test("Office scene shows online Workers that are not assigned to a logical role", () => {
+test("Office scene keeps an unbound device visible until it reports a tool", () => {
   const f = setup(); try {
     const registration = f.workers.register({ name: "第二台 Worker", registrationSecret: "scene-test-second-worker-123", platform: "test", hardware: {} }, f.now + 20);
     const approved = f.workers.approveRegistration(registration.registrationId, "owner", f.now + 21);
     f.workers.pollRegistration(registration.registrationId, "scene-test-second-worker-123", f.now + 22);
     const secondWorkerId = String(approved.workerId);
     f.workers.markConnected(secondWorkerId, f.now + 23);
-    f.workers.updateCapabilities(secondWorkerId, [{ capability: "generic", runtime: "test", status: "READY" }], f.now + 23);
     const scene = f.scene(f.now + 24);
     assert.deepEqual(scene.workerSummary, { total: 2, online: 2 });
     assert.equal(scene.members.filter((member) => member.kind === "ROLE").length, 1);
-    assert.deepEqual(scene.members.filter((member) => member.kind === "WORKER").map((member) => ({ id: member.binding.worker_id, name: member.displayName, state: member.activity.state })), [{ id: secondWorkerId, name: "第二台 Worker", state: "IDLE" }]);
+    assert.deepEqual(scene.members.filter((member) => member.kind === "WORKER").map((member) => ({ id: member.binding.worker_id, name: member.displayName, state: member.activity.state })), [{ id: secondWorkerId, name: "第二台 Worker", state: "WAITING" }]);
+  } finally { f.close(); }
+});
+
+test("Office shows separate tool people on a single Worker and gives activity only to the actual runtime", () => {
+  const f = setup(); try {
+    f.workers.rename(f.workerId, "GoosePC", "owner", f.now + 4);
+    const entries = [
+      { capability: "llm.inference", runtime: "ollama", status: "READY", evidence_state: "VERIFIED" },
+      { capability: "llm.inference", runtime: "lmstudio", status: "UNAVAILABLE" },
+      { capability: "opencode", runtime: "opencode", status: "READY", evidence_state: "VERIFIED" },
+      { capability: "shell", runtime: "opencode", status: "READY" },
+    ];
+    f.workers.updateCapabilities(f.workerId, entries, f.now + 5);
+    f.workers.updateModels(f.workerId, [
+      { runtime: "ollama", id: "llama-a", status: "ready" },
+      { runtime: "ollama", id: "llama-b", status: "ready" },
+    ], f.now + 5);
+    const ollama = f.db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ? AND runtime = 'ollama'", f.workerId)!;
+    f.workers.grantCapability(f.workerId, ollama.id, "owner", f.now + 6);
+    const opencode = f.db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ? AND capability = 'opencode'", f.workerId)!;
+    const seats = (at = f.now + 20) => f.scene(at).members.filter((seat) => seat.tool?.workerId === f.workerId);
+    const tool = (name: string, at?: number) => seats(at).find((seat) => seat.displayName === name)!;
+    assert.deepEqual(seats().map((seat) => seat.displayName), ["Ollama", "OpenCode"]);
+    assert.ok(seats().every((seat) => seat.tool?.workerName === "GoosePC"));
+    assert.deepEqual(tool("Ollama").tool?.models, ["llama-a", "llama-b"]);
+    assert.equal(tool("Ollama").activity.state, "IDLE");
+    assert.equal(tool("OpenCode").activity.state, "WAITING");
+    assert.deepEqual(f.scene().workerSummary, { total: 1, online: 1 });
+    assert.equal(f.scene().members.some((seat) => seat.kind === "WORKER"), false);
+    assert.equal(f.scene().members.some((seat) => seat.id === f.member.id), true);
+    f.workers.grantCapability(f.workerId, opencode.id, "owner", f.now + 6);
+    assert.equal(tool("OpenCode").activity.state, "IDLE");
+
+    const task = f.tasks.create({ source: "hermes", title: "Summarize a test fixture", taskType: "llm.inference", instruction: "Read only",
+      context: {}, payload: {}, execution: { capabilities: ["llm.inference"], resources: {} },
+      limits: { timeoutSeconds: 60, maxAttempts: 1 }, priority: "normal", inputArtifactIds: [] }, f.now + 7);
+    const assignment = f.tasks.assign(String(task.id), f.workerId, f.now + 8, { workerId: f.workerId, runtime: "ollama", model: { name: "llama-b" } })!;
+    assert.equal(tool("Ollama").activity.state, "WAITING");
+    f.tasks.accept(String(task.id), assignment.attemptId, f.workerId, f.now + 9);
+    assert.equal(tool("Ollama").activity.state, "WAITING");
+    f.tasks.started(String(task.id), assignment.attemptId, f.workerId, f.now + 10);
+    assert.equal(tool("Ollama").activity.state, "WORKING");
+    assert.equal(tool("Ollama").activity.model, "llama-b");
+    assert.equal(tool("OpenCode").activity.state, "WAITING");
+    assert.equal(tool("OpenCode").activity.taskId, undefined);
+
+    assert.equal(tool("Ollama", f.now + 100_000).activity.state, "UNKNOWN");
+    assert.equal(tool("OpenCode", f.now + 100_000).activity.state, "OFFLINE");
+    assert.equal(tool("OpenCode", f.now + 100_000).id, tool("OpenCode").id);
   } finally { f.close(); }
 });
 

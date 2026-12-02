@@ -84,17 +84,39 @@ export function OfficePage({ refreshVersion }: { refreshVersion: number }) {
   const toggleDemo = () => { setDemo((value) => !value); setSelection("overview"); setPage(0); };
   const members = data?.members ?? [];
   const manager = members.find((m) => m.binding.kind === "HERMES_PROFILE" && /^(manager|orchestrator|hermes)$/i.test(m.seatKey));
-  const workers = members.filter((m) => m !== manager);
-  const logicalMembers = members.filter((m) => m.kind !== "WORKER");
+  const seats = members.filter((m) => m !== manager);
+  const logicalMembers = members.filter((m) => m.kind === "ROLE");
+  const toolGroups = new Map<string, { name: string; members: OfficeSceneMember[] }>();
+  for (const member of seats) {
+    if (!member.tool) continue;
+    const { workerId, workerName } = member.tool;
+    const group = toolGroups.get(workerId) ?? { name: workerName, members: [] };
+    group.members.push(member);
+    toolGroups.set(workerId, group);
+  }
+  const toolCount = seats.filter((m) => m.tool).length;
   const workerSummary = data?.workerSummary ?? { total: 0, online: 0 };
-  const pages = Math.max(1, Math.ceil(workers.length / 5));
+  const pages = Math.max(1, Math.ceil(seats.length / 5));
   useEffect(() => { if (page >= pages) setPage(pages - 1); }, [page, pages]);
   const member = selection.startsWith("member:") ? members.find((m) => m.id === selection.slice(7)) : undefined;
+  useEffect(() => {
+    if (data && selection.startsWith("member:") && !member) setSelection("overview");
+  }, [data, selection, member]);
   const person = member ?? (selection === "orchestrator" ? manager : undefined);
   const work = person?.activity ?? (selection === "orchestrator" ? data?.orchestrator : undefined);
-  const focusMember = (m: OfficeSceneMember) => { const index = workers.findIndex((w) => w.id === m.id); if (index >= 0) setPage(Math.floor(index / 5)); setSelection(`member:${m.id}`); };
+  const focusMember = (m: OfficeSceneMember) => { const index = seats.findIndex((seat) => seat.id === m.id); if (index >= 0) setPage(Math.floor(index / 5)); setSelection(`member:${m.id}`); };
   const time = (value?: string) => value ? new Date(value).toLocaleTimeString("zh-TW", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "—";
   const button = (label: string, action: () => void, props: Record<string, unknown> = {}) => h("button", { type: "button", onClick: action, ...props }, (props.children as React.ReactNode) ?? label);
+  const memberButton = (m: OfficeSceneMember) => button("", () => focusMember(m), {
+    key: m.id, className: "vo-member-chip", "aria-pressed": selection === `member:${m.id}`,
+    "aria-label": m.tool ? `${m.tool.workerName} 的 ${m.displayName}` : undefined,
+    title: stale ? "資料待同步" : m.activity.reason,
+    children: [
+      h("span", { key: "avatar", className: "vo-chip-avatar", "aria-hidden": true }, m.displayName.slice(0, 1)),
+      h("span", { key: "name" }, h("strong", null, m.displayName), m.tool ? null : h("small", null, m.role.name)),
+      h(Badge, { key: "badge", activity: m.activity, stale }),
+    ],
+  });
   const missionItems = data?.missions.filter((m) => selection === "results" ? m.hasResult : selection === "attention" ? m.bucket === "attention" : true) ?? [];
   const stats = data?.board;
   return h("div", { className: `virtual-office${night ? " vo-night" : ""}`, "data-mode": demo ? "demo" : "live" },
@@ -106,10 +128,10 @@ export function OfficePage({ refreshVersion }: { refreshVersion: number }) {
     stale ? h("div", { className: "vo-banner vo-error-banner", role: "alert" }, h("span", null, `即時資料暫時無法更新：${error}。已停止人物活動，保留最後快照。`), button("重新連線", () => setRetry((n) => n + 1))) : null,
     !demo && office && !office.workflowHealth.officeEnabled ? h("div", { className: "vo-banner" }, "辦公室尚未啟用，成員不會接收新工作。", h("a", { href: "/settings" }, "查看設定 →")) : null,
     !data ? h("section", { className: "vo-empty", role: "status" }, h("span", { className: "vo-empty-symbol" }, "V"), h("h2", null, error ? "辦公室暫時無法連線" : "正在打開你的辦公室"), h("p", null, error || "準備場景與團隊的最新工作狀態…"), button("先體驗示範辦公室", toggleDemo)) : h(React.Fragment, null,
-      h("div", { className: "vo-space-heading" }, h("div", null, h("span", { className: "vo-live-dot" }), h("strong", null, demo ? "團隊工作室" : office?.name), h("span", null, "一個空間，看見整個團隊。")), h("span", { className: "vo-space-count" }, `${logicalMembers.length} 位角色 · ${workerSummary.online}/${workerSummary.total} 台 Worker 線上 · ${stats!.active} 件進行中`)),
+      h("div", { className: "vo-space-heading" }, h("div", null, h("span", { className: "vo-live-dot" }), h("strong", null, demo ? "團隊工作室" : office?.name)), h("span", { className: "vo-space-count" }, `${toolCount} 個工具 · ${workerSummary.online}/${workerSummary.total} 台裝置線上 · ${stats!.active} 件交辦進行中`)),
       h("div", { className: "vo-workspace" },
         h("section", { className: "vo-stage", "aria-label": "沉浸式辦公室" },
-          fallback ? h("div", { className: "vo-fallback" }, h("h2", null, "使用簡潔辦公室檢視"), h("p", null, "3D 檢視已關閉。你仍可查看成員、交辦與成果；裝置不支援 WebGL 時也會使用這個檢視。"), h("div", { className: "vo-fallback-members" }, members.map((m) => button(`${m.displayName} · ${statePresentation[stale ? "UNKNOWN" : m.activity.state].label}`, () => focusMember(m), { key: m.id }))), button("開啟 3D 場景", () => setFallback(false))) : h("div", { className: "vo-render-host", ref: host }, !ready ? h("div", { className: "vo-scene-loading", role: "status" }, "正在佈置工作室…") : null),
+          fallback ? h("div", { className: "vo-fallback" }, h("h2", null, "使用簡潔辦公室檢視"), h("p", null, "3D 檢視已關閉。請在下方選擇工具、成員或工作看板。"), button("開啟 3D 場景", () => setFallback(false))) : h("div", { className: "vo-render-host", ref: host }, !ready ? h("div", { className: "vo-scene-loading", role: "status" }, "正在佈置工作室…") : null),
           h("div", { className: "vo-scene-caption", "aria-hidden": true }, h("span", null, "THE STUDIO"), h("small", null, `${inside ? "室內視角" : "全景視角"} · ${night ? "晚間光線" : "日間光線"}`)),
           h("div", { className: "vo-scene-tools", "aria-label": "場景控制" },
             button("−", () => scene.current?.zoom(-.2), { "aria-label": "縮小場景", disabled: fallback }), button("＋", () => scene.current?.zoom(.2), { "aria-label": "放大場景", disabled: fallback }),
@@ -121,15 +143,25 @@ export function OfficePage({ refreshVersion }: { refreshVersion: number }) {
         h("aside", { className: "vo-inspector", "aria-label": "辦公室詳細資訊" },
           h("div", { className: "vo-inspector-top" }, h("span", { className: "vo-eyebrow" }, work ? "TEAM MEMBER" : selection === "overview" ? "OFFICE OVERVIEW" : "WORKSPACE"), selection !== "overview" ? button("×", () => setSelection("overview"), { "aria-label": "關閉詳細資訊" }) : null),
           work ? h(React.Fragment, null,
-            h("div", { className: "vo-person-heading" }, h("div", { className: "vo-avatar", style: { "--state-color": statePresentation[stale ? "UNKNOWN" : work.state].color } as React.CSSProperties }, (person?.displayName ?? "H").slice(0, 1)), h("h2", null, person?.displayName ?? "Hermes"), h("p", null, person?.role.name ?? "Orchestrator / 團隊主管"), h(Badge, { activity: work, stale })),
-            h("div", { className: "vo-detail-section" }, h("span", null, "目前任務"), h("h3", null, work.missionTitle ?? "等待下一份工作"), h("p", null, stale ? "資料暫時無法更新，請以重新連線後的狀態為準。" : work.reason), work.stepKey ? h("small", null, `步驟 · ${work.stepKey}`) : null),
+            h("div", { className: "vo-person-heading" }, h("div", { className: "vo-avatar", style: { "--state-color": statePresentation[stale ? "UNKNOWN" : work.state].color } as React.CSSProperties }, (person?.displayName ?? "H").slice(0, 1)), h("h2", null, person?.displayName ?? "Hermes"), h("p", null, person?.tool?.workerName ?? person?.role.name ?? "Orchestrator / 團隊主管"), h(Badge, { activity: work, stale })),
+            h("div", { className: "vo-detail-section" }, h("span", null, "目前任務"), h("h3", null, work.taskTitle ?? work.missionTitle ?? "等待下一份工作"), h("p", null, stale ? "資料暫時無法更新，請以重新連線後的狀態為準。" : work.reason), work.stepKey ? h("small", null, `步驟 · ${work.stepKey}`) : null),
             work.bindingStatus && work.bindingStatus !== "MATCHED" ? h("div", { className: "vo-inline-note", role: "status" }, `綁定狀態：${bindingLabels[work.bindingStatus]}。角色設定與實際 Worker 已分開顯示，未自動改派。`, work.configured ? h("small", null, `設定：${[work.configured.runtime, work.configured.model].filter(Boolean).join(" / ") || "未指定"}`) : null, work.observed ? h("small", null, `觀察：${work.observed.runtimes?.join(", ") || "未回報 runtime"}`) : null) : null,
-            h("dl", { className: "vo-facts" }, h("dt", null, "執行裝置"), h("dd", null, work.workerName ?? work.workerId ?? (selection === "orchestrator" || person?.binding.kind === "HERMES_PROFILE" ? "Hermes" : "尚未指派")), h("dt", null, "模型 / 工具"), h("dd", null, work.model ?? work.runtime ?? person?.binding.model_id ?? person?.binding.runtime ?? "尚未回報"), h("dt", null, "活動工作"), h("dd", null, stale ? "待同步" : `${work.activeCount}${person ? ` / ${person.maxConcurrency} 個執行槽` : " 件"}`)),
-            h("div", { className: "vo-inspector-actions" }, button("聚焦工作席", () => scene.current?.focus(selection), { disabled: fallback }), !demo && work.taskId ? h("a", { href: `/tasks/${encodeURIComponent(work.taskId)}` }, "查看執行任務 ↗") : null, !demo && work.missionId ? h("a", { href: `/missions/${encodeURIComponent(work.missionId)}` }, "查看交辦與成果 ↗") : null, !demo && person?.kind === "ROLE" ? h("a", { href: "/office/members" }, "成員與綁定設定") : null)) : selection === "overview" ? h(React.Fragment, null,
-              h("h2", null, "今天，一起完成。"), h("p", { className: "vo-intro" }, "點選一位同事，看看他正在忙什麼；或走近看板，掌握團隊進度。"),
+            h("dl", { className: "vo-facts" },
+              h("dt", null, "執行裝置"), h("dd", null, work.workerName ?? work.workerId ?? (selection === "orchestrator" || person?.binding.kind === "HERMES_PROFILE" ? "Hermes" : "尚未指派")),
+              h("dt", null, person?.tool ? "模型" : "模型 / 工具"), h("dd", null, work.model ?? (person?.tool ? person.tool.models.join("、") || "—" : work.runtime ?? person?.binding.model_id ?? person?.binding.runtime ?? "尚未回報")),
+              h("dt", null, "活動工作"), h("dd", null, stale ? "待同步" : person?.tool ? `${work.activeCount} 件 · 裝置共用 ${person.maxConcurrency} 個執行槽` : `${work.activeCount}${person ? ` / ${person.maxConcurrency} 個執行槽` : " 件"}`),
+            ),
+            h("div", { className: "vo-inspector-actions" },
+              button("聚焦工作席", () => scene.current?.focus(selection), { disabled: fallback }),
+              !demo && work.taskId ? h("a", { href: `/tasks/${encodeURIComponent(work.taskId)}` }, "查看執行任務 ↗") : null,
+              !demo && work.missionId ? h("a", { href: `/missions/${encodeURIComponent(work.missionId)}` }, "查看交辦與成果 ↗") : null,
+              !demo && person?.tool ? h("a", { href: `/workers/${encodeURIComponent(person.tool.workerId)}` }, "查看裝置 ↗") : null,
+              !demo && person?.kind === "ROLE" ? h("a", { href: "/office/members" }, "成員與綁定設定") : null,
+            )) : selection === "overview" ? h(React.Fragment, null,
+              h("h2", null, "今天，一起完成。"), h("p", { className: "vo-intro" }, "點選工具人物查看它的裝置、模型和目前工作。"),
               h("div", { className: "vo-board-summary" }, (["todo", "active", "attention", "completed"] as const).map((key) => button("", () => setSelection(key === "attention" ? "attention" : "board"), { key, children: [h("span", { key: "label" }, bucketNames[key]), h("strong", { key: "count" }, stats![key])] }))),
               h("div", { className: "vo-manager-summary" }, h("div", null, h("span", { className: "vo-eyebrow" }, "YOUR ORCHESTRATOR"), h("h3", null, manager?.displayName ?? "Hermes")), h(Badge, { activity: manager?.activity ?? data.orchestrator, stale }), h("p", null, (manager?.activity ?? data.orchestrator).reason), button("看看主管在做什麼 →", () => setSelection("orchestrator"))),
-              !logicalMembers.length ? h("p", { className: "vo-inline-note" }, "目前沒有設定團隊角色；線上 Worker 仍會以實體裝置顯示。新增角色與綁定後即可交辦 Mission。", h("a", { href: "/office/members" }, "查看成員設定 →")) : null,
+              !demo && !logicalMembers.length ? h("p", { className: "vo-inline-note" }, h("a", { href: "/office/members" }, "查看成員設定 →")) : null,
               h("div", { className: "vo-inspector-footnote" }, "人物動作是工作狀態的視覺呈現。", h("br"), "只有收到實際執行回報，才會顯示工作中。")) : h(React.Fragment, null,
                 h("h2", null, selection === "results" ? "成果櫃" : selection === "attention" ? "等你處理" : "團隊工作看板"),
                 h("p", { className: "vo-intro" }, selection === "results" ? "已完成彙整的成果；外部交付回執請進入交辦詳情查看。" : selection === "attention" ? "需要補充資料、確認或排除阻礙的交辦。" : "以每筆交辦的目前執行輪次統計。"),
@@ -137,7 +169,23 @@ export function OfficePage({ refreshVersion }: { refreshVersion: number }) {
                 h("div", { className: "vo-mission-list" }, missionItems.length ? missionItems.map((m) => h("article", { key: m.id }, h("span", { className: `vo-mission-phase vo-phase-${m.bucket}` }, bucketNames[m.bucket]), demo ? h("h3", null, m.title) : h("a", { href: `/missions/${encodeURIComponent(m.id)}` }, m.title), m.waitReason ? h("small", null, m.waitReason === "WAITING_OWNER" ? "等待你補充資料" : m.waitReason) : null, h("time", { dateTime: m.updatedAt }, time(m.updatedAt)))) : h("p", { className: "vo-inline-note" }, "目前沒有符合條件的工作。")),
                 !demo ? h("a", { className: "vo-all-missions", href: "/missions" }, "查看所有交辦 ↗") : null))),
       h("div", { className: "vo-equipment-bar", "aria-label": "辦公設備" }, button("▤ 工作看板", () => setSelection("board"), { "aria-pressed": selection === "board" }), button(`▱ 成果櫃 · ${stats!.results}`, () => setSelection("results"), { "aria-pressed": selection === "results" }), button(`◷ 等你處理 · ${stats!.attention}`, () => setSelection("attention"), { "aria-pressed": selection === "attention" }), button(fallback ? "3D 檢視" : "簡潔檢視", () => setFallback(!fallback)), h("span", null, "拖曳調整視角 · 點選人物與設備")),
-      h("section", { className: "vo-team-strip", "aria-label": "團隊成員" }, button("", () => setSelection("orchestrator"), { className: "vo-member-chip", "aria-pressed": selection === "orchestrator", children: [h("span", { key: "avatar", className: "vo-chip-avatar" }, "H"), h("span", { key: "name" }, h("strong", null, manager?.displayName ?? "Hermes"), h("small", null, "Orchestrator")), h(Badge, { key: "badge", activity: manager?.activity ?? data.orchestrator, stale })] }), members.filter((m) => m !== manager).map((m) => button("", () => focusMember(m), { key: m.id, className: "vo-member-chip", "aria-pressed": selection === `member:${m.id}`, children: [h("span", { key: "avatar", className: "vo-chip-avatar" }, m.displayName.slice(0, 1)), h("span", { key: "name" }, h("strong", null, m.displayName), h("small", null, m.role.name)), h(Badge, { key: "badge", activity: m.activity, stale })] }))),
+      h("section", { className: "vo-team-strip", "aria-label": "角色與工具人物" },
+        h("div", { className: "vo-team-group" },
+          h("span", { className: "vo-team-group-label" }, "角色"),
+          h("div", { className: "vo-team-group-members" },
+            button("", () => setSelection("orchestrator"), { className: "vo-member-chip", "aria-pressed": selection === "orchestrator", children: [h("span", { key: "avatar", className: "vo-chip-avatar", "aria-hidden": true }, "H"), h("span", { key: "name" }, h("strong", null, manager?.displayName ?? "Hermes")), h(Badge, { key: "badge", activity: manager?.activity ?? data.orchestrator, stale })] }),
+            seats.filter((m) => !m.tool && m.kind === "ROLE").map(memberButton),
+          ),
+        ),
+        [...toolGroups.entries()].map(([id, group]) => h("div", { className: "vo-team-group", key: id, role: "group", "aria-label": group.name },
+          h("span", { className: "vo-team-group-label" }, group.name),
+          h("div", { className: "vo-team-group-members" }, group.members.map(memberButton)),
+        )),
+        seats.some((m) => m.kind === "WORKER") ? h("div", { className: "vo-team-group" },
+          h("span", { className: "vo-team-group-label" }, "尚未回報工具"),
+          h("div", { className: "vo-team-group-members" }, seats.filter((m) => m.kind === "WORKER").map(memberButton)),
+        ) : null,
+      ),
       h("section", { className: "vo-activity-bar", "aria-label": "最近活動" }, h("span", { className: "vo-activity-title" }, "最近動態"), data.recentEvents.length ? data.recentEvents.slice(0, 3).map((e) => h("div", { className: "vo-activity-item", key: e.id }, h("time", { dateTime: e.at }, time(e.at)), demo ? h("span", null, e.title) : h("a", { href: `/missions/${encodeURIComponent(e.missionId)}`, title: e.type }, `${eventLabels[e.type] ?? "交辦進度已更新"} · ${e.title}`))) : h("span", { className: "vo-muted" }, "辦公室已就緒，等待第一份交辦。")),
       h("div", { className: "vo-legend", "aria-label": "狀態圖例" }, Object.entries(statePresentation).filter(([key]) => key !== "PLANNING").map(([key, p]) => h("span", { key }, h("i", { style: { background: p.color } }), p.label)), h("small", null, "動作與姿態為狀態比喻；螢幕圖樣非即時程式輸出。"))))
   ;

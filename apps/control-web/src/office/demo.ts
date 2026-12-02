@@ -3,14 +3,20 @@ import type { OfficeActivityState, OfficeSceneData } from "../../../../packages/
 /** Explicit preview only. Never posted to the API or mixed into the live projection. */
 export function demoOffice(tick = 0): OfficeSceneData {
   const states: OfficeActivityState[] = ["WORKING", "REVIEWING", "DELIVERING", "IDLE", "WAITING", "OFFLINE", "ERROR", "UNKNOWN"];
-  const names = ["阿程", "小析", "小文", "阿研", "小審"];
-  const roles = ["工程師", "分析師", "撰稿員", "研究員", "審查員"];
-  const models = ["Codex", "Python", "本機模型", "本機模型", "審查模型"];
+  const tools = [
+    { workerId: "goosepc", workerName: "GoosePC", name: "Ollama", runtime: "ollama", capabilities: ["llm.inference"], models: ["llama3.2"] },
+    { workerId: "goosepc", workerName: "GoosePC", name: "OpenCode", runtime: "opencode", capabilities: ["opencode"], models: [] },
+    { workerId: "mac", workerName: "Mac Worker", name: "oMLX", runtime: "omlx", capabilities: ["llm.inference"], models: ["demo-model"] },
+    { workerId: "mac", workerName: "Mac Worker", name: "Codex", runtime: "codex", capabilities: ["codex"], models: [] },
+    { workerId: "nas", workerName: "NAS Worker", name: "Python", runtime: "python", capabilities: ["python"], models: [] },
+  ];
   const titles = ["實作辦公室狀態呈現", "審閱研究資料", "交付團隊週報", "整理下一份研究題目", "等待補充參考資料"];
   const now = new Date().toISOString();
-  const members = names.map((name, i) => {
+  const members = tools.map(({ name, ...tool }, i) => {
     const state = states[(i + tick) % states.length];
-    return { id: `demo-${i}`, displayName: name, seatKey: `desk-${i}`, kind: "ROLE" as const, role: { name: roles[i] }, binding: { kind: "WORKER_SELECTOR", runtime: models[i] }, maxConcurrency: 1, activity: { state, reason: "示範動畫：這不是實際執行中的任務", missionId: `demo-mission-${i}`, missionTitle: titles[i], workerName: ["Worker Mac", "Worker NAS", "Worker Windows"][i % 3], model: models[i], activeCount: ["WORKING", "REVIEWING", "DELIVERING"].includes(state) ? 1 : 0 } };
+    return { id: `demo-${i}`, displayName: name, seatKey: `desk-${i}`, kind: "TOOL" as const, role: { name: "AI 工具" }, tool,
+      binding: { kind: "WORKER_SELECTOR", worker_id: tool.workerId, runtime: tool.runtime }, maxConcurrency: 1,
+      activity: { state, reason: "這是示範任務", missionId: `demo-mission-${i}`, missionTitle: titles[i], workerName: tool.workerName, runtime: tool.runtime, model: tool.models[0], activeCount: ["WORKING", "REVIEWING", "DELIVERING"].includes(state) ? 1 : 0 } };
   });
   return {
     observedAt: now, members, workerSummary: { total: 3, online: 3 },

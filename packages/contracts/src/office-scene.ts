@@ -22,11 +22,12 @@ export interface OfficeSceneMember {
   id: string;
   displayName: string;
   seatKey: string;
-  kind: "ROLE" | "WORKER";
+  kind: "ROLE" | "WORKER" | "TOOL";
   role: { name: string };
   binding: Record<string, any>;
   maxConcurrency: number;
   activity: OfficeActivity;
+  tool?: { workerId: string; workerName: string; runtime?: string; capabilities: string[]; models: string[] };
 }
 export interface OfficeSceneMission {
   id: string;
