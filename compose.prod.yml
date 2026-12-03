@@ -2,7 +2,7 @@ name: personal-ai-control-plane
 
 services:
   pai-control-plane:
-    image: ghcr.io/cuweiwei/personal-ai-control-plane@sha256:3b2a5d77715c2209406be01630a18000880745b9d45cda685c262ff633486c45
+    image: ghcr.io/cuweiwei/personal-ai-control-plane@sha256:f775a0da18181b8cbddabe53954a30d93cac9e92ac1c19ff51bb885f4c21ae32
     restart: unless-stopped
     user: "106808:106808"
     command: ["node", "--experimental-strip-types", "apps/control-plane/src/index.ts"]
