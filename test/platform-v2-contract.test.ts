@@ -24,7 +24,7 @@ function input(key = "hermes-op-1") {
     task_type: "codex",
     description: "Inspect the workspace without changing files.",
     input: { question: "status" },
-    requirements: { capabilities_all: [{ id: "codex", contract_version: 2 }], workspace_ref: "workspace-1" },
+    requirements: { capabilities_all: [{ id: "codex", contract_version: 2 }], workspace_ref: "workspace-1", required_worker: "goosepc-worker-id" },
     criteria: [{ id: "criterion-1", kind: "evidence", description: "Return a bounded result." }],
     priority: "normal",
     execution_timeout_seconds: 60,
@@ -82,6 +82,26 @@ test("platform v2 rejects a task type whose typed capability is missing", () => 
     execution_timeout_seconds: 60,
     retry_policy: { max_attempts: 1, effect_class: "READ_ONLY" },
   }), /WORKSPACE_REQUIRED_FOR_CODEX/);
+});
+
+test("platform v2 validates explicit OpenCode agent identity and execution mode", () => {
+  const request = {
+    schema_version: 2,
+    source: "hermes",
+    idempotency_key: "opencode-agent-1",
+    source_intent_ref: "opencode-agent-intent-1",
+    task_type: "opencode",
+    description: "Run a named workspace agent.",
+    input: { workspace_id: "workspace-1", agent: "goosepc-main", agent_mode: "subagent" },
+    requirements: { capabilities_all: [{ id: "opencode", contract_version: 1 }], workspace_ref: "workspace-1", required_worker: "goosepc-worker-id" },
+    criteria: [],
+    execution_timeout_seconds: 60,
+    retry_policy: { max_attempts: 1, effect_class: "WORKSPACE_WRITE" },
+  };
+  assert.equal(parseTaskContractV2Input(request).payload.agent, "goosepc-main");
+  assert.equal(parseTaskContractV2Input(request).payload.agent_mode, "subagent");
+  assert.throws(() => parseTaskContractV2Input({ ...request, input: { agent: "goosepc-main", agent_mode: "all" } }), /OPENCODE_AGENT_MODE_INVALID/);
+  assert.throws(() => parseTaskContractV2Input({ ...request, input: { agent_mode: "subagent" } }), /OPENCODE_AGENT_REQUIRED_FOR_MODE/);
 });
 
 test("platform v2 workspace cancellation stays UNKNOWN until stop evidence confirms release", () => {
@@ -184,7 +204,7 @@ test("platform v2 HTTP and MCP adapters share the Task domain", async () => {
     workers.approveRegistration(registration.registrationId);
     const enrollment = workers.pollRegistration(registration.registrationId, "query-registration-secret-123");
     workers.markConnected(String(enrollment.workerId), 1000);
-    workers.updateCapabilities(String(enrollment.workerId), [{ capability: "llm.inference", runtime: "ollama", status: "READY", contract_version: 2, evidence_state: "VERIFIED" }], 1000);
+    workers.updateCapabilities(String(enrollment.workerId), [{ capability: "llm.inference", runtime: "ollama", status: "READY", contract_version: 2, evidence_state: "VERIFIED" }]);
     workers.grantCapability(String(enrollment.workerId), String(db.one<Record<string, any>>("SELECT id FROM worker_capabilities WHERE worker_id = ?", enrollment.workerId)!.id), "owner", 1000);
     workers.updateModels(String(enrollment.workerId), [{ runtime: "ollama", id: "llama3:latest", status: "ready" }], 1000);
     const queried = await jsonRequest("/api/v2/capabilities/query", { method: "POST", body: JSON.stringify({ requirements: { capabilities_all: [{ id: "llm.inference", contract_version: 2 }], runtime: { id: "ollama" }, model: { id: "llama3:latest", mode: "required" } } }) });

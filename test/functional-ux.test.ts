@@ -24,7 +24,7 @@ function genericTask(overrides: Record<string, unknown> = {}) {
   return { source: "hermes", title: "test", taskType: "generic" as const, instruction: "do it", context: {}, payload: {}, execution: { capabilities: ["generic"], runtime: "auto", resources: {} }, limits: { timeoutSeconds: 60, maxAttempts: 2 }, priority: "normal" as const, inputArtifactIds: [], ...overrides };
 }
 function workerFixture(base: number) {
-  const fixture = setup(); const registration = fixture.workers.register({ name: "Worker", registrationSecret: "registration-secret-123456", platform: "linux", hardware: {} }, base); const approved = fixture.workers.approveRegistration(registration.registrationId, "owner", base + 1); fixture.workers.pollRegistration(registration.registrationId, "registration-secret-123456", base + 2); const workerId = String(approved.workerId); fixture.workers.markConnected(workerId, base + 3); return { ...fixture, workerId };
+  const fixture = setup(); const registration = fixture.workers.register({ name: "Worker", registrationSecret: "registration-secret-123456", platform: "linux", hardware: {} }, base); const approved = fixture.workers.approveRegistration(registration.registrationId, "owner", base + 1); fixture.workers.pollRegistration(registration.registrationId, "registration-secret-123456", base + 2); const workerId = String(approved.workerId); fixture.db.run("UPDATE workers SET capability_policy_version = 1 WHERE id = ?", workerId); fixture.workers.markConnected(workerId, base + 3); return { ...fixture, workerId };
 }
 
 test("F01 retry creates a new run and preserves task-wide attempt history", () => {

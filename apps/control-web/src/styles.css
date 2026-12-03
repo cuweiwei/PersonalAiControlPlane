@@ -273,3 +273,14 @@ summary { cursor: pointer; color: #5d7664; font-size: .75rem; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* Worker lifecycle and owner installer */
+.registration-host { display: block; margin-top: .2rem; color: var(--muted); font-size: .65rem; overflow-wrap: anywhere; }
+.worker-readiness { margin: .4rem 0; padding: .55rem .7rem; background: #f4f4ed; border-radius: 5px; }
+.worker-readiness summary { margin: 0; }
+.worker-readiness p { margin: .45rem 0 0; }
+.installer-card { margin-bottom: 1rem; }
+.installer-card .worker-toolbar { margin-bottom: .5rem; }
+.command-box { display: grid; grid-template-columns: minmax(0, 1fr) max-content; align-items: center; gap: .75rem; margin: 1rem 0; padding: .7rem; background: #eef0e8; border: 1px solid var(--line); border-radius: 6px; }
+.command-box pre { max-height: 8rem; margin: 0; overflow: auto; color: #4b6656; font: .72rem/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .command-box { grid-template-columns: 1fr; } }

@@ -10,9 +10,17 @@
     "group_id": { "type": ["string", "null"] },
     "parent_task_id": { "type": ["string", "null"] },
     "title": { "type": "string", "minLength": 1, "maxLength": 500 },
-    "task_type": { "enum": ["llm.inference", "codex", "python", "command", "generic"] },
+    "task_type": { "enum": ["llm.inference", "codex", "opencode", "claude", "python", "command", "generic"] },
     "instruction": { "type": "string", "minLength": 1, "maxLength": 1000000 },
     "context": { "type": "object" },
+    "payload": {
+      "type": "object",
+      "properties": {
+        "agent": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "agent_mode": { "enum": ["primary", "subagent"] }
+      },
+      "additionalProperties": true
+    },
     "execution": { "$ref": "#/$defs/execution" },
     "limits": { "$ref": "#/$defs/limits" },
     "priority": { "enum": ["low", "normal", "high", "urgent"] },

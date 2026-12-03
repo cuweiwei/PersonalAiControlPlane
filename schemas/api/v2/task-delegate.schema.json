@@ -11,10 +11,16 @@
     "source_intent_ref": { "type": "string", "minLength": 1, "maxLength": 500 },
     "conversation_ref": { "type": ["string", "null"], "maxLength": 500 },
     "work_ref": { "type": ["object", "null"], "required": ["id", "revision", "owner"], "additionalProperties": false, "properties": { "id": { "type": "string" }, "revision": { "type": "integer", "minimum": 0 }, "owner": { "type": "string" } } },
-    "task_type": { "enum": ["llm.inference", "codex", "python", "command", "generic"] },
+    "task_type": { "enum": ["llm.inference", "codex", "opencode", "claude", "python", "command", "generic"] },
     "description": { "type": "string", "minLength": 1, "maxLength": 100000 },
     "title": { "type": "string", "maxLength": 1000 },
-    "input": { "type": "object" },
+    "input": {
+      "type": "object",
+      "properties": {
+        "agent": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_./:-]{0,199}$" },
+        "agent_mode": { "enum": ["primary", "subagent"] }
+      }
+    },
     "requirements": { "type": "object" },
     "criteria": { "type": "array", "items": { "type": "object" } },
     "input_artifact_ids": { "type": "array", "items": { "type": "string" } },

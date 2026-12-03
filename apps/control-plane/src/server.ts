@@ -12,6 +12,10 @@ import { WorkerService } from "./workers/worker-service.ts";
 import { WorkerCoordinator } from "./workers/worker-channel.ts";
 import { SettingsService } from "./settings/settings-service.ts";
 import { HealthMonitor } from "./systems/health-monitor.ts";
+import { body, bodyJson, json, normalizedAddress, writeJson } from "./http.ts";
+import { handleWorkerRoutes } from "./workers/worker-http.ts";
+import { recordBootPresence } from "./workers/boot-presence.ts";
+import { requireAdmin } from "./workers/worker-management-auth.ts";
 import { HermesCallbackDispatcher } from "./callbacks/outbox.ts";
 import { ModelTestService } from "./models/model-test-service.ts";
 import { ModelPreferenceService } from "./models/model-preference-service.ts";
@@ -28,29 +32,24 @@ import { ComputerSessionService } from "./computers/computer-session-service.ts"
 import { DispatchService } from "./dispatch/dispatch-service.ts";
 import { parseDispatchReleasePayload, parseDispatchRulePayload } from "./dispatch/rule-registry.ts";
 import { parseDispatchRequest } from "../../../packages/contracts/src/dispatch.ts";
-import { parseCreateMemberInput, parseCreateMissionInput, parseCreateRoleInput, parseCreateTaskInput, parseRegistrationInput, parseTaskContractV2Input } from "../../../packages/contracts/src/index.ts";
+import { parseCreateMemberInput, parseCreateMissionInput, parseCreateRoleInput, parseCreateTaskInput, parseTaskContractV2Input } from "../../../packages/contracts/src/index.ts";
 
 type Options = { db: ControlPlaneDatabase; tasks: TaskService; workers: WorkerService; coordinator: WorkerCoordinator; missionCoordinator?: MissionCoordinator; artifacts: ArtifactStorage; settings: SettingsService; health: HealthMonitor; events: EventHub; office?: OfficeService; missions?: MissionService; plans?: PlanService; callback?: HermesCallbackDispatcher; modelTests?: ModelTestService; modelPreferences?: ModelPreferenceService; onboarding?: OnboardingService; agentWork?: AgentWorkService; computers?: ComputerSessionService; dispatch?: DispatchService; assetRoot?: string; isReady?: () => boolean };
 type Row = Record<string, any>;
+const workerInstallerStatus = new Map([
+  ["WORKER_INSTALL_INVITE_EXPIRED", 410], ["WORKER_INSTALL_INVITE_ALREADY_USED", 409],
+  ["WORKER_INSTALL_INVITE_PLATFORM_MISMATCH", 400], ["WORKER_INSTALL_HTTPS_REQUIRED", 503],
+  ["WORKER_INSTALL_SOURCE_REF_UNCONFIGURED", 503],
+]);
 const systemEntrySettings: Record<string, string> = { "control-plane": "control_plane_entry_url", hermes: "hermes_entry_url", contexthub: "contexthub_entry_url", "information-radar": "information_radar_entry_url" };
 function projectSystemEntries(items: Record<string, unknown>[], values: Record<string, unknown>): Record<string, unknown>[] { return items.map((item) => { const setting = systemEntrySettings[String(item.id)]; return setting && values[setting] ? { ...item, entryUrl: values[setting] } : item; }); }
-const JSON_LIMIT = 5 * 1024 * 1024;
-
-function writeJson(response: ServerResponse, status: number, body: unknown): void { const data = Buffer.from(JSON.stringify(body)); response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "content-length": data.length }); response.end(data); }
 function errorBody(code: string, message = code, details?: unknown): { error: { code: string; message: string; details?: unknown } } { return { error: { code, message, ...(details === undefined ? {} : { details }) } }; }
 function requestId(request: IncomingMessage): string { return request.headers["x-request-id"]?.toString() || randomUUID(); }
 function pathParts(request: IncomingMessage): string[] { return new URL(request.url ?? "/", "http://localhost").pathname.split("/").filter(Boolean).map((part) => decodeURIComponent(part)); }
 function query(request: IncomingMessage): URLSearchParams { return new URL(request.url ?? "/", "http://localhost").searchParams; }
 function jsonValue(value: string): any { try { return JSON.parse(value); } catch { return null; } }
-function json(value: unknown, fallback: any = {}): any { try { return value === null || value === undefined ? fallback : JSON.parse(String(value)); } catch { return fallback; } }
 function dateQuery(value: string | null): number | undefined { if (!value) return undefined; const timestamp = Date.parse(value); if (!Number.isFinite(timestamp)) throw new Error("INVALID_DATE_RANGE"); return timestamp; }
 
-async function body(request: IncomingMessage, limit: number): Promise<Buffer> {
-  const chunks: Buffer[] = []; let size = 0;
-  for await (const chunk of request) { const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk); size += buffer.length; if (size > limit) throw new Error("REQUEST_TOO_LARGE"); chunks.push(buffer); }
-  return Buffer.concat(chunks);
-}
-async function bodyJson(request: IncomingMessage): Promise<Record<string, unknown>> { const raw = await body(request, JSON_LIMIT); if (!raw.length) return {}; const parsed = JSON.parse(raw.toString("utf8")); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("INVALID_JSON_BODY"); return parsed as Record<string, unknown>; }
 function authWorker(request: IncomingMessage, workers: WorkerService): Row { const value = request.headers.authorization; const token = value?.startsWith("Bearer ") ? value.slice(7) : ""; const worker = workers.authenticate(token); if (!worker) throw new Error("INVALID_WORKER_TOKEN"); return worker; }
 function actor(request: IncomingMessage): string { const value = request.headers["x-actor"]?.toString().trim(); return value && value.length <= 120 ? value : "owner"; }
 function stepUpActor(request: IncomingMessage): string {
@@ -60,11 +59,6 @@ function stepUpActor(request: IncomingMessage): string {
   }
   return actor(request);
 }
-function normalizedAddress(value: string): string {
-  const normalized = value.replace(/^::ffff:/, "");
-  return isIP(normalized) === 0 ? normalized : normalized.toLowerCase();
-}
-
 async function internalPeerAllowed(request: IncomingMessage): Promise<boolean> {
   if (request.headers.origin) return false;
   const remote = normalizedAddress(request.socket.remoteAddress ?? "");
@@ -99,29 +93,58 @@ export function createControlPlaneServer(options: Options) {
     const runtime = requirements.runtime && typeof requirements.runtime === "object" ? String((requirements.runtime as Row).id ?? "") : typeof requirements.runtime === "string" ? requirements.runtime : "";
     const modelName = requirements.model && typeof requirements.model === "object" ? String((requirements.model as Row).id ?? (requirements.model as Row).name ?? "") : typeof requirements.model === "string" ? requirements.model : "";
     const modelMode = requirements.model && typeof requirements.model === "object" ? String((requirements.model as Row).mode ?? "any") : modelName ? "required" : "any";
-    const rows = options.db.all<Row>("SELECT w.id AS worker_id, w.name, w.status, w.enabled, w.drain, w.last_heartbeat_at, wc.capability, wc.runtime, wc.runtime_version, wc.grant_status, wc.evidence_state, wc.verification_expires_at, wc.verification_ref, wc.contract_version, wc.descriptor_json FROM workers w JOIN worker_capabilities wc ON wc.worker_id = w.id WHERE w.removed_at IS NULL AND wc.superseded_at IS NULL ORDER BY w.id, wc.capability");
+    const workspaceRef = typeof requirements.workspace_ref === "string" ? requirements.workspace_ref : "";
+    const requiredWorker = typeof requirements.required_worker === "string" ? requirements.required_worker : "";
+    const rows = options.db.all<Row>(`
+      SELECT w.id AS worker_id, w.name, w.status, w.enabled, w.drain, wc.capability, wc.runtime, wc.status AS capability_status,
+        wc.grant_status, wc.evidence_state, wc.verification_expires_at, wc.verification_ref, wc.contract_version, wc.descriptor_json
+      FROM workers w JOIN worker_capabilities wc ON wc.worker_id = w.id
+      WHERE w.removed_at IS NULL AND wc.superseded_at IS NULL AND (? = '' OR w.id = ?)
+      ORDER BY w.id, wc.capability, wc.runtime`, requiredWorker, requiredWorker);
     const grouped = new Map<string, Row>();
     for (const row of rows) {
-      const item = grouped.get(String(row.worker_id)) ?? { worker_id: row.worker_id, name: row.name, status: row.status, capabilities: [], verification_refs: [] };
-      const descriptor = json(row.descriptor_json, {});
-      (item.capabilities as Row[]).push({ id: row.capability, runtime: row.runtime, runtime_version: row.runtime_version, contract_version: Number(row.contract_version ?? 1), evidence_state: row.evidence_state ?? "ADVERTISED", grant_status: row.grant_status ?? "DISCOVERED", descriptor });
-      if (row.verification_ref) (item.verification_refs as string[]).push(String(row.verification_ref));
+      const item = grouped.get(String(row.worker_id)) ?? {
+        worker_id: row.worker_id, name: row.name, status: row.status, enabled: Boolean(row.enabled), drain: Boolean(row.drain),
+        capabilities: [],
+      };
+      if (["READY", "HEALTHY"].includes(row.capability_status) && row.grant_status === "GRANTED" && row.evidence_state === "VERIFIED"
+        && (row.verification_expires_at == null || Number(row.verification_expires_at) > observedAt)) {
+        (item.capabilities as Row[]).push(row);
+      }
       grouped.set(String(row.worker_id), item);
     }
     const matchedCandidates: Row[] = [];
     const rejectionReasons: Row[] = [];
     for (const candidate of grouped.values()) {
-      const capabilities = candidate.capabilities as Row[];
-      const missing = required.filter((requirement) => !capabilities.some((item) => item.id === requirement.id && Number(item.contract_version ?? 1) >= requirement.contractVersion && item.grant_status === "GRANTED" && item.evidence_state === "VERIFIED" && (!item.verification_expires_at || Number(item.verification_expires_at) > observedAt)));
-      const runtimeMissing = runtime && !capabilities.some((item) => String(item.runtime ?? "") === runtime) ? ["runtime_unavailable"] : [];
+      const capabilities = (candidate.capabilities as Row[]).filter((capability) => !runtime || capability.runtime === runtime);
+      const missing = required.filter((requirement) => !capabilities.some((item) => item.capability === requirement.id && Number(item.contract_version ?? 1) >= requirement.contractVersion));
+      const runtimeMissing = runtime && capabilities.length === 0 ? ["runtime_unavailable"] : [];
       const models = options.db.all<Row>("SELECT runtime, model_id, status, present FROM worker_models WHERE worker_id = ? AND present = 1 AND status = 'READY'", candidate.worker_id);
       const hasAnyModel = models.some((item) => !runtime || String(item.runtime ?? "") === runtime);
       const hasRequestedModel = modelName && models.some((item) => String(item.model_id ?? "") === modelName && (!runtime || String(item.runtime ?? "") === runtime));
       const modelMissing = modelName && ((modelMode === "required" && !hasRequestedModel) || (modelMode !== "required" && !hasAnyModel)) ? ["model_unavailable"] : [];
-      const workerAvailable = candidate.status === "ONLINE";
-      const reasons = [...missing.map((id) => `capability_unverified:${id}`), ...runtimeMissing, ...modelMissing, ...(workerAvailable ? [] : ["worker_offline"])]
-      if (reasons.length === 0) matchedCandidates.push({ worker_id: candidate.worker_id, name: candidate.name, capabilities: capabilities.map((item) => item.id), verification_refs: [...new Set(candidate.verification_refs as string[])] });
-      else rejectionReasons.push({ worker_id: candidate.worker_id, reasons: [...missing.map((requirement) => `capability_unverified:${requirement.id}`), ...runtimeMissing, ...modelMissing, ...(workerAvailable ? [] : ["worker_offline"])] });
+      const workspaces = options.db.all<Row>("SELECT workspace_id, capabilities_json FROM worker_workspaces WHERE worker_id = ? AND state = 'READY'", candidate.worker_id);
+      const workspaceMissing = workspaceRef && !workspaces.some((workspace) => workspace.workspace_id === workspaceRef)
+        ? ["workspace_unavailable"] : [];
+      const workerUnavailable = !candidate.enabled ? ["worker_disabled"] : candidate.drain ? ["worker_paused"] : candidate.status !== "ONLINE" ? ["worker_offline"] : [];
+      const reasons = [...missing.map((item) => `capability_unverified:${item.id}`), ...runtimeMissing, ...modelMissing, ...workspaceMissing, ...workerUnavailable];
+      if (reasons.length > 0) {
+        rejectionReasons.push({ worker_id: candidate.worker_id, reasons });
+        continue;
+      }
+      const openCodeWorkspaces = new Set(workspaces
+        .filter((workspace) => (!workspaceRef || workspace.workspace_id === workspaceRef) && json(workspace.capabilities_json, []).includes("opencode"))
+        .map((workspace) => workspace.workspace_id));
+      const openCodeAgents = capabilities.filter((item) => item.capability === "opencode" && item.runtime === "opencode")
+        .flatMap((item) => {
+          const agents = json(item.descriptor_json, {}).properties?.agents;
+          return Array.isArray(agents) ? agents.filter((agent) => openCodeWorkspaces.has(agent.workspaceId)) : [];
+        });
+      matchedCandidates.push({
+        worker_id: candidate.worker_id, name: candidate.name, capabilities: [...new Set(capabilities.map((item) => item.capability))],
+        verification_refs: [...new Set(capabilities.flatMap((item) => item.verification_ref ? [String(item.verification_ref)] : []))],
+        ...(openCodeAgents.length > 0 ? { opencode_agents: openCodeAgents } : {}),
+      });
     }
     const ttlSeconds = Math.max(1, Number(options.settings.get().hermes_brain_capability_ttl_seconds ?? 30));
     return { snapshot_id: randomUUID(), observed_at: new Date(observedAt).toISOString(), expires_at: new Date(observedAt + ttlSeconds * 1000).toISOString(), matched_candidates: matchedCandidates, rejection_reasons: rejectionReasons, verification_refs: [...new Set(matchedCandidates.flatMap((item) => item.verification_refs as string[]))], queue: { queued: Number(options.tasks.summary({ status: "QUEUED" }).total ?? 0) }, load: { workers_online: [...grouped.values()].filter((item) => item.status === "ONLINE").length }, cost_status: { state: "NOT_TRACKED", provider_verified: false } };
@@ -434,41 +457,17 @@ export function createControlPlaneServer(options: Options) {
         if (method === "POST" && parts[4] === "approve" && parts.length === 5) { const input = await bodyJson(request); return writeJson(response, 200, options.computers.approve(sessionId, String(input.scope_hash ?? input.scopeHash ?? ""), stepUpActor(request), Date.now())), true; }
         if (method === "POST" && parts[4] === "control" && parts.length === 5) { const input = await bodyJson(request); const action = String(input.action ?? "") as "pause" | "resume" | "close" | "revoke"; if (!["pause", "resume", "close", "revoke"].includes(action)) throw new Error("INVALID_SESSION_ACTION"); const expected = Number(input.expected_revision ?? input.expectedRevision); if (!Number.isInteger(expected)) throw new Error("MISSING_EXPECTED_REVISION"); return writeJson(response, 202, options.computers.control(sessionId, action, expected, stepUpActor(request), Date.now())), true; }
       }
-      if (parts[2] === "workers") {
-        if (method === "GET" && parts.length === 3) return writeJson(response, 200, { items: options.workers.listWorkers() }), true;
-        if (parts[3] === "registrations") {
-          if (method === "GET" && parts.length === 4) return writeJson(response, 200, { items: options.workers.listRegistrations() }), true;
-          const registrationId = parts[4];
-          if (method === "POST" && parts[5] === "approve") return writeJson(response, 200, options.workers.approveRegistration(registrationId)), true;
-          if (method === "POST" && parts[5] === "reject") { options.workers.rejectRegistration(registrationId); return writeJson(response, 200, { status: "rejected", registrationId }), true; }
-          if (method === "DELETE" && parts.length === 5) return writeJson(response, 200, options.workers.removeRegistration(registrationId, stepUpActor(request))), true;
-        }
-        if (method === "GET" && parts.length === 4) { const worker = options.workers.getWorker(parts[3]); if (!worker) throw new Error("WORKER_NOT_FOUND"); return writeJson(response, 200, worker), true; }
-        const workerId = parts[3]; if (!workerId) throw new Error("WORKER_NOT_FOUND");
-        if (method === "POST" && parts[4] === "onboarding") { if (!options.onboarding) throw new Error("ONBOARDING_UNAVAILABLE"); return writeJson(response, 201, options.onboarding.createForWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "diagnostics") {
-          const key = request.headers["idempotency-key"]?.toString(); if (!key) throw new Error("MISSING_IDEMPOTENCY_KEY"); const input = await bodyJson(request); const requestHash = safeHash(input); const scope = `worker:${workerId}:diagnostics`; const prior = options.db.one<Row>("SELECT * FROM operation_receipts WHERE scope = ? AND operation_key = ?", scope, key); if (prior) { if (prior.request_hash !== requestHash) throw new Error("IDEMPOTENCY_CONFLICT"); return writeJson(response, Number(prior.status_code), json(prior.response_json)), true; }
-          const kind = String(input.kind ?? ""); if (!["MODEL", "CODEX"].includes(kind)) throw new Error("INVALID_DIAGNOSTIC_KIND"); const workspaceId = input.workspace_id === undefined ? undefined : String(input.workspace_id); if (kind === "CODEX" && workspaceId && !options.db.one("SELECT workspace_id FROM worker_workspaces WHERE worker_id = ? AND workspace_id = ?", workerId, workspaceId)) throw new Error("WORKSPACE_MISSING");
-          const created = options.tasks.create({ source: "control-plane", title: `${kind === "MODEL" ? "模型" : "Codex"} 診斷`, taskType: kind === "MODEL" ? "llm.inference" : "codex", purpose: "WORKER_TEST", instruction: kind === "MODEL" ? "回覆 OK，這是唯讀模型連線診斷。" : "只讀檢查指定 workspace 是否可讀，回覆專案摘要；不得修改檔案或執行專案測試。", context: { diagnostic: true, kind }, payload: { target: (input.target ?? null) as any }, execution: { capabilities: [kind === "MODEL" ? "llm.inference" : "codex"], workerId, runtime: kind === "MODEL" ? "auto" : "auto", ...(workspaceId ? { workspaceId } : {}), resources: {} }, limits: { timeoutSeconds: 120, maxAttempts: 1 }, priority: "normal", inputArtifactIds: [] }, Date.now());
-          const result = { taskId: created.id, status: created.status, kind, workerId }; options.db.run("INSERT INTO operation_receipts(scope, operation_key, request_hash, status_code, response_json, created_at) VALUES (?, ?, ?, 202, ?, ?)", scope, key, requestHash, JSON.stringify(result), Date.now()); return writeJson(response, 202, result), true;
-        }
-        if (method === "PATCH" && parts[4] === "preferences") {
-          const key = request.headers["idempotency-key"]?.toString(); if (!key) throw new Error("MISSING_IDEMPOTENCY_KEY"); const match = request.headers["if-match"]?.toString().match(/worker-preferences-(\d+)/); if (!match) throw new Error("MISSING_IF_MATCH"); const input = await bodyJson(request); const requestHash = safeHash(input); const scope = `worker:${workerId}:preferences`; const prior = options.db.one<Row>("SELECT * FROM operation_receipts WHERE scope = ? AND operation_key = ?", scope, key); if (prior) { if (prior.request_hash !== requestHash) throw new Error("IDEMPOTENCY_CONFLICT"); return writeJson(response, Number(prior.status_code), json(prior.response_json)), true; }
-          const preference = options.workers.updatePreferences(workerId, { mode: input.mode as "NORMAL" | "IDLE_ONLY" | undefined, idleThresholdSeconds: input.idle_threshold_seconds === null ? null : input.idle_threshold_seconds === undefined ? undefined : Number(input.idle_threshold_seconds), pause: input.pause as { kind: "NONE" | "TIMED" | "INDEFINITE"; durationSeconds?: number } | undefined }, Number(match[1])); const result = { desired: preference, applied: { state: "PENDING", preferencesVersion: preference.version } }; options.db.run("INSERT INTO operation_receipts(scope, operation_key, request_hash, status_code, response_json, created_at) VALUES (?, ?, ?, 200, ?, ?)", scope, key, requestHash, JSON.stringify(result), Date.now()); return writeJson(response, 200, result), true;
-        }
-        if (method === "PATCH" && parts.length === 4) { const input = await bodyJson(request); options.workers.rename(workerId, String(input.name ?? ""), actor(request)); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "enable") { options.workers.setEnabled(workerId, true, actor(request)); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "disable") { options.workers.setEnabled(workerId, false, actor(request)); options.coordinator.closeWorker(workerId, 4005, "worker disabled"); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "drain") { options.workers.setDrain(workerId, true, actor(request)); options.workers.updatePreferences(workerId, { pause: { kind: "INDEFINITE" } }); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "resume") { options.workers.setDrain(workerId, false, actor(request)); options.workers.updatePreferences(workerId, { pause: { kind: "NONE" } }); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "capabilities" && parts[6] === "grant") { options.workers.grantCapability(workerId, parts[5], stepUpActor(request)); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "POST" && parts[4] === "capabilities" && parts[6] === "revoke") { options.workers.revokeCapability(workerId, parts[5], stepUpActor(request)); return writeJson(response, 200, options.workers.getWorker(workerId)), true; }
-        if (method === "DELETE" && parts.length === 4) { const removed = options.workers.remove(workerId, stepUpActor(request)); options.coordinator.closeWorker(workerId); return writeJson(response, 200, removed), true; }
+      if (method === "POST" && parts[2] === "worker" && parts[3] === "boot-presence" && parts.length === 4) {
+        const authorization = request.headers.authorization ?? "";
+        const token = /^Bearer (paib_[A-Za-z0-9_-]{43})$/.exec(authorization)?.[1];
+        if (!token) return writeJson(response, 401, { error: { code: "INVALID_BOOT_CREDENTIAL" } }), true;
+        let workerId: unknown;
+        try { workerId = JSON.parse((await body(request, 1_024)).toString("utf8"))?.worker_id; }
+        catch { return writeJson(response, 400, { error: { code: "INVALID_BOOT_REPORT" } }), true; }
+        if (typeof workerId !== "string" || !recordBootPresence(options.db, workerId, token)) return writeJson(response, 401, { error: { code: "INVALID_BOOT_CREDENTIAL" } }), true;
+        response.writeHead(204, { "cache-control": "no-store" }); response.end(); return true;
       }
-      if (parts[2] === "worker" && parts[3] === "registration") {
-        if (method === "POST" && parts.length === 4) { const input = parseRegistrationInput(await bodyJson(request)); if (options.settings.get().registration_enabled === false) throw new Error("REGISTRATION_DISABLED"); return writeJson(response, 202, options.workers.register(input)), true; }
-        const registrationId = parts[4]; const secret = request.headers["x-registration-secret"]?.toString() ?? ""; if (method === "GET" && registrationId) return writeJson(response, 200, options.workers.pollRegistration(registrationId, secret)), true;
-      }
+      if (["workers", "worker", "worker-onboarding", "worker-installer"].includes(parts[2]) && await handleWorkerRoutes(options, request, response, parts, q)) return true;
       if (parts[2] === "models" && method === "GET") { let items = options.workers.listModels(q.get("present") === "false"); const search = q.get("search")?.trim().toLowerCase(); if (search) items = items.filter((item) => [item.worker, item.runtime, item.model, item.displayName].some((value) => String(value ?? "").toLowerCase().includes(search))); if (q.get("worker_id")) items = items.filter((item) => item.workerId === q.get("worker_id")); if (q.get("runtime")) items = items.filter((item) => item.runtime === q.get("runtime")); if (q.get("dispatchable") === "true") items = items.filter((item) => item.dispatchable === true); return writeJson(response, 200, { items, observedAt: new Date().toISOString() }), true; }
       if (parts[2] === "model-test-templates" && method === "GET") { if (!options.modelTests) throw new Error("MODEL_TEST_UNAVAILABLE"); return writeJson(response, 200, { items: options.modelTests.listTemplates(), observedAt: new Date().toISOString() }), true; }
       if (parts[2] === "model-tests" && options.modelTests) {
@@ -480,16 +479,11 @@ export function createControlPlaneServer(options: Options) {
         if (method === "POST" && parts.length === 3) return writeJson(response, 201, options.modelPreferences.create(await bodyJson(request), request.headers["idempotency-key"]?.toString())), true;
         const preferenceId = parts[3]; if (!preferenceId) throw new Error("PREFERENCE_NOT_FOUND"); const match = request.headers["if-match"]?.toString().match(/preference-(\d+)/); if ((method === "PATCH" || method === "DELETE") && !match) throw new Error("MISSING_IF_MATCH"); if (method === "PATCH") return writeJson(response, 200, options.modelPreferences.update(preferenceId, await bodyJson(request), Number(match![1]))), true; if (method === "DELETE") return writeJson(response, 200, options.modelPreferences.remove(preferenceId, Number(match![1]))), true;
       }
-      if (parts[2] === "worker-onboarding" && options.onboarding) {
-        if (method === "POST" && parts.length === 3) { const input = await bodyJson(request); return writeJson(response, 201, options.onboarding.create(String(input.platform ?? ""), Array.isArray(input.selected_capabilities) ? input.selected_capabilities : [])), true; }
-        const onboardingId = parts[3]; if (!onboardingId) throw new Error("ONBOARDING_NOT_FOUND"); if (method === "GET") { const result = options.onboarding.get(onboardingId); if (!result) throw new Error("ONBOARDING_NOT_FOUND"); return writeJson(response, 200, result), true; } if (method === "PATCH") return writeJson(response, 200, options.onboarding.update(onboardingId, await bodyJson(request))), true;
-      }
-      if (parts[2] === "worker-installer" && method === "GET" && options.onboarding) return writeJson(response, 200, options.onboarding.installer(String(q.get("platform") ?? ""), q.get("onboarding_id"))), true;
       if (parts[2] === "systems" && method === "GET") { const values = options.settings.get(); const items = projectSystemEntries(options.health.list(Boolean(options.isReady?.() ?? true)), values); return writeJson(response, 200, { items }), true; }
       if (parts[2] === "settings") {
         if (method === "GET" && parts[3] === "effective") { const effective = options.settings.getEffective(); response.setHeader("etag", `\"settings-${effective.version}\"`); return writeJson(response, 200, effective), true; }
         if (method === "GET" && parts.length === 3) return writeJson(response, 200, options.settings.get()), true;
-        if (method === "PATCH" && parts.length === 3) { const expected = request.headers["if-match"]?.toString().match(/settings-(\d+)/)?.[1]; const patched = options.settings.patch(await bodyJson(request), Date.now(), expected === undefined ? undefined : Number(expected)) as Row; response.setHeader("etag", `\"settings-${patched.version}\"`); return writeJson(response, 200, { ...(patched.values as Row), ...patched }), true; }
+        if (method === "PATCH" && parts.length === 3) { const input = await bodyJson(request); if (Object.prototype.hasOwnProperty.call(input, "registration_enabled")) requireAdmin(request); const expected = request.headers["if-match"]?.toString().match(/settings-(\d+)/)?.[1]; const patched = options.settings.patch(input, Date.now(), expected === undefined ? undefined : Number(expected)) as Row; response.setHeader("etag", `\"settings-${patched.version}\"`); return writeJson(response, 200, { ...(patched.values as Row), ...patched }), true; }
       }
       if (parts[2] === "dashboard" && method === "GET") {
         const now = Date.now(); const since = now - 86_400_000; const observedAt = new Date(now).toISOString();
@@ -538,8 +532,8 @@ export function createControlPlaneServer(options: Options) {
       const rawCode = error instanceof Error ? error.message : "INTERNAL_ERROR";
       const code = rawCode.startsWith("UNKNOWN_FIELD:") ? "UNKNOWN_FIELD" : rawCode.startsWith("INVALID_FIELD:") ? "INVALID_FIELD" : rawCode;
       const details = error && typeof error === "object" && "details" in error ? (error as { details?: unknown }).details : undefined;
-      const status = ["TASK_NOT_FOUND", "WORKER_NOT_FOUND", "REGISTRATION_NOT_FOUND", "ARTIFACT_NOT_FOUND", "CAPABILITY_NOT_FOUND", "PREFERENCE_NOT_FOUND", "ONBOARDING_NOT_FOUND", "MODEL_TEST_NOT_FOUND", "DELIVERY_NOT_FOUND", "OFFICE_NOT_FOUND", "ROLE_NOT_FOUND", "MISSION_NOT_FOUND", "COMMAND_NOT_FOUND", "OPERATION_NOT_FOUND", "SKILL_NOT_FOUND", "SKILL_VERSION_NOT_FOUND", "ROUTINE_NOT_FOUND", "GOAL_NOT_FOUND", "MILESTONE_NOT_FOUND", "ATTENTION_NOT_FOUND", "BROWSER_SESSION_NOT_FOUND", "TEACHING_SESSION_NOT_FOUND", "BUDGET_ACCOUNT_NOT_FOUND", "BUDGET_RESERVATION_NOT_FOUND", "COMPUTER_SESSION_NOT_FOUND", "OBSERVATION_NOT_FOUND", "DISPATCH_PROPOSAL_NOT_FOUND", "DISPATCH_REQUEST_NOT_FOUND", "DISPATCH_RULE_NOT_FOUND", "DISPATCH_RELEASE_NOT_FOUND", "DISPATCH_SHADOW_NOT_FOUND", "DISPATCH_OBSERVATION_NOT_FOUND"] .includes(code) ? 404 : code === "INVALID_WORKER_TOKEN" ? 401 : code === "REGISTRATION_DISABLED" || code === "STEP_UP_REQUIRED" || code === "INTERNAL_ROUTE_FORBIDDEN" || code === "SESSION_ACCESS_DENIED" ? 403 : ["INVALID_TASK_STATE", "INVALID_REGISTRATION_STATE", "INVALID_ATTENTION_STATE", "WORKER_BUSY", "REGISTRATION_ALREADY_FINALIZED", "IDEMPOTENCY_CONFLICT", "TASK_CHANGED", "CURSOR_STALE", "SETTING_OVERRIDDEN", "WORKER_PREFERENCES_CHANGED", "SETTINGS_CHANGED", "PREFERENCE_CHANGED", "INPUT_ARTIFACT_EXPIRED", "RECEIPT_CONFLICT", "TEMPLATE_CHANGED", "WORKSPACE_MISSING", "ARTIFACT_CONTENT_CONFLICT", "RESULT_ARTIFACT_NOT_READY", "ARTIFACT_MISSING", "REVISION_CONFLICT", "PLAN_ALREADY_COMMITTED", "RESULT_CONFLICT", "SEAT_ALREADY_ASSIGNED", "ADMISSION_DEFERRED", "STALE_EXECUTION", "STALE_DECISION", "LIMIT_WAIT_OWNER", "FINALIZATION_INCOMPLETE", "RECOVERY_RECONCILIATION_REQUIRED", "RECOVERY_MODE", "COMMAND_RETRY_NOT_AVAILABLE", "MISSION_TERMINAL", "MISSION_NOT_TERMINAL", "SIDE_EFFECT_IN_PROGRESS", "OPERATION_NOT_IMPLEMENTED", "SKILL_NOT_READY", "VALIDATION_INCOMPLETE", "BINDING_REVISION_STALE", "GOAL_NOT_ACTIVE", "BUDGET_EXHAUSTED", "EXECUTION_UNKNOWN", "FEATURE_DISABLED", "CAPABILITY_UNAVAILABLE", "BUDGET_RESERVATION_NOT_FOUND", "INVALID_GOAL_STATE", "MILESTONES_INCOMPLETE", "DESKTOP_BUSY", "SESSION_CHANGED", "DESKTOP_CHANGED", "SESSION_NOT_ACTIVE", "SESSION_SCOPE_DENIED", "APP_SCOPE_DENIED", "COMPUTER_CAPABILITY_UNAVAILABLE", "CAPTURE_SCOPE_MISMATCH", "CAPTURE_SCOPE_DENIED", "OBSERVATION_STALE", "OBSERVATION_REQUIRED", "OBSERVATION_NOT_FOUND", "INVALID_OPERATION_SCOPE", "OPERATION_SEQUENCE_CONFLICT", "OPERATION_ALREADY_EXISTS", "INVALID_SESSION_STATE", "INVALID_SESSION_ACTION", "STOP_UNCONFIRMED", "SESSION_EXPIRED", "WINDOW_REF_INVALID", "DRIVER_ENDPOINT_REQUIRED", "DRIVER_SCHEMA_UNSUPPORTED", "APPROVAL_REQUIRED", "CUA_DIRECTION_REQUIRED", "CUA_KEYS_REQUIRED", "COMPUTER_OBSERVATION_LIMIT", "DISPATCH_REQUEST_CONFLICT", "DISPATCH_ACTION_CONFLICT", "DISPATCH_COMMIT_CONFLICT", "DISPATCH_PROPOSAL_EXPIRED", "DISPATCH_PROPOSAL_RELEASED", "DISPATCH_PROPOSAL_NOT_COMMITTABLE", "DISPATCH_PROPOSAL_REVOKED", "DISPATCH_ALREADY_ACCEPTED", "DISPATCH_PROPOSAL_NOT_RESOLVABLE", "DISPATCH_SESSION_CHANGED", "DISPATCH_RULE_REVISION_CONFLICT", "DISPATCH_RULE_STATE_CHANGED", "DISPATCH_RULE_INVALID_TRANSITION", "DISPATCH_RELEASE_CHANGED", "DISPATCH_OPERATION_UNAVAILABLE", "DISPATCH_RULE_RISK_UNSUPPORTED", "DISPATCH_SUBJECT_MISMATCH", "DISPATCH_OBSERVATION_CONFLICT", "DISPATCH_SHADOW_CONFLICT", "DISPATCH_SHADOW_ACTION_CONFLICT", "DISPATCH_SHADOW_RULE_NOT_ACTIVE", "DISPATCH_SHADOW_COMPARISON_CONFLICT", "DISPATCH_PROMOTION_RULE_NOT_SHADOW", "DISPATCH_PROMOTION_EVALUATION_UNAVAILABLE"].includes(code) || code.startsWith("OPERATION_UNAVAILABLE:") ? 409 : ["TASK_ARCHIVED", "ARTIFACT_EXPIRED", "OFFICE_DISABLED", "BRAIN_V2_DISABLED"].includes(code) ? ["OFFICE_DISABLED", "BRAIN_V2_DISABLED"].includes(code) ? 503 : 410 : code === "PREVIEW_UNSUPPORTED" ? 415 : code === "REQUEST_TOO_LARGE" || code === "DISPATCH_REQUEST_TOO_LARGE" ? 413 : code === "TARGET_UNKNOWN" || code === "TEST_PARAMETER_UNSUPPORTED" ? 422 : code.startsWith("INVALID_") || code.startsWith("UNKNOWN_") || code === "REGISTRATION_SECRET_TOO_SHORT" || code === "INVALID_JSON_BODY" || code === "MISSING_IDEMPOTENCY_KEY" || code === "INVALID_COMMAND_FAILURE" || code.startsWith("MISSING_OPERATION_PARAMETER") || code === "MISSING_SOURCE_INTENT_KEY" || code === "MISSING_SOURCE_INTENT_REF" || code === "CONTRACT_UPGRADE_REQUIRED" || code === "MCP_METHOD_NOT_FOUND" || code === "REVISION_REQUIRED" || code === "BRAIN_V2_REQUIRED" || code.includes("must be") || code === "WORKSPACE_CONFLICT" || code === "INVALID_COMMAND" || code === "TASK_TYPE_CAPABILITY_MISMATCH" || code === "WORKSPACE_REQUIRED_FOR_CODEX" || code === "WORKSPACE_REQUIRED_FOR_OPENCODE" || code.startsWith("INVALID_DISPATCH_") || ["DISPATCH_OBSERVATION_SOURCE_INVALID", "DISPATCH_OBSERVATION_NOT_SINGLE_ACTION", "DISPATCH_LABEL_SOURCE_INVALID", "DISPATCH_LABEL_EVIDENCE_REQUIRED", "DISPATCH_EVALUATION_THRESHOLD_INVALID", "DISPATCH_EVALUATION_EVIDENCE_INVALID", "DISPATCH_DEGRADATION_WINDOW_INVALID"].includes(code) ? 400 : 500;
-      return writeJson(response, status, { ...errorBody(code, code, details), requestId: requestId(request) }), true;
+      const status = ["TASK_NOT_FOUND", "WORKER_NOT_FOUND", "REGISTRATION_NOT_FOUND", "ARTIFACT_NOT_FOUND", "CAPABILITY_NOT_FOUND", "PREFERENCE_NOT_FOUND", "ONBOARDING_NOT_FOUND", "MODEL_TEST_NOT_FOUND", "DELIVERY_NOT_FOUND", "OFFICE_NOT_FOUND", "ROLE_NOT_FOUND", "MISSION_NOT_FOUND", "COMMAND_NOT_FOUND", "OPERATION_NOT_FOUND", "SKILL_NOT_FOUND", "SKILL_VERSION_NOT_FOUND", "ROUTINE_NOT_FOUND", "GOAL_NOT_FOUND", "MILESTONE_NOT_FOUND", "ATTENTION_NOT_FOUND", "BROWSER_SESSION_NOT_FOUND", "TEACHING_SESSION_NOT_FOUND", "BUDGET_ACCOUNT_NOT_FOUND", "BUDGET_RESERVATION_NOT_FOUND", "COMPUTER_SESSION_NOT_FOUND", "OBSERVATION_NOT_FOUND", "DISPATCH_PROPOSAL_NOT_FOUND", "DISPATCH_REQUEST_NOT_FOUND", "DISPATCH_RULE_NOT_FOUND", "DISPATCH_RELEASE_NOT_FOUND", "DISPATCH_SHADOW_NOT_FOUND", "DISPATCH_OBSERVATION_NOT_FOUND"] .includes(code) ? 404 : code === "INVALID_WORKER_TOKEN" ? 401 : code === "REGISTRATION_DISABLED" || code === "STEP_UP_REQUIRED" || code === "INTERNAL_ROUTE_FORBIDDEN" || code === "SESSION_ACCESS_DENIED" || code === "ADMIN_MANAGEMENT_FORBIDDEN" ? 403 : ["INVALID_TASK_STATE", "INVALID_REGISTRATION_STATE", "INVALID_ATTENTION_STATE", "WORKER_BUSY", "REGISTRATION_ALREADY_FINALIZED", "IDEMPOTENCY_CONFLICT", "TASK_CHANGED", "CURSOR_STALE", "SETTING_OVERRIDDEN", "WORKER_PREFERENCES_CHANGED", "SETTINGS_CHANGED", "PREFERENCE_CHANGED", "INPUT_ARTIFACT_EXPIRED", "RECEIPT_CONFLICT", "TEMPLATE_CHANGED", "WORKSPACE_MISSING", "ARTIFACT_CONTENT_CONFLICT", "RESULT_ARTIFACT_NOT_READY", "ARTIFACT_MISSING", "REVISION_CONFLICT", "PLAN_ALREADY_COMMITTED", "RESULT_CONFLICT", "SEAT_ALREADY_ASSIGNED", "ADMISSION_DEFERRED", "STALE_EXECUTION", "STALE_DECISION", "LIMIT_WAIT_OWNER", "FINALIZATION_INCOMPLETE", "RECOVERY_RECONCILIATION_REQUIRED", "RECOVERY_MODE", "COMMAND_RETRY_NOT_AVAILABLE", "MISSION_TERMINAL", "MISSION_NOT_TERMINAL", "SIDE_EFFECT_IN_PROGRESS", "OPERATION_NOT_IMPLEMENTED", "SKILL_NOT_READY", "VALIDATION_INCOMPLETE", "BINDING_REVISION_STALE", "GOAL_NOT_ACTIVE", "BUDGET_EXHAUSTED", "EXECUTION_UNKNOWN", "FEATURE_DISABLED", "CAPABILITY_UNAVAILABLE", "BUDGET_RESERVATION_NOT_FOUND", "INVALID_GOAL_STATE", "MILESTONES_INCOMPLETE", "DESKTOP_BUSY", "SESSION_CHANGED", "DESKTOP_CHANGED", "SESSION_NOT_ACTIVE", "SESSION_SCOPE_DENIED", "APP_SCOPE_DENIED", "COMPUTER_CAPABILITY_UNAVAILABLE", "CAPTURE_SCOPE_MISMATCH", "CAPTURE_SCOPE_DENIED", "OBSERVATION_STALE", "OBSERVATION_REQUIRED", "OBSERVATION_NOT_FOUND", "INVALID_OPERATION_SCOPE", "OPERATION_SEQUENCE_CONFLICT", "OPERATION_ALREADY_EXISTS", "INVALID_SESSION_STATE", "INVALID_SESSION_ACTION", "STOP_UNCONFIRMED", "SESSION_EXPIRED", "WINDOW_REF_INVALID", "DRIVER_ENDPOINT_REQUIRED", "DRIVER_SCHEMA_UNSUPPORTED", "APPROVAL_REQUIRED", "CUA_DIRECTION_REQUIRED", "CUA_KEYS_REQUIRED", "COMPUTER_OBSERVATION_LIMIT", "DISPATCH_REQUEST_CONFLICT", "DISPATCH_ACTION_CONFLICT", "DISPATCH_COMMIT_CONFLICT", "DISPATCH_PROPOSAL_EXPIRED", "DISPATCH_PROPOSAL_RELEASED", "DISPATCH_PROPOSAL_NOT_COMMITTABLE", "DISPATCH_PROPOSAL_REVOKED", "DISPATCH_ALREADY_ACCEPTED", "DISPATCH_PROPOSAL_NOT_RESOLVABLE", "DISPATCH_SESSION_CHANGED", "DISPATCH_RULE_REVISION_CONFLICT", "DISPATCH_RULE_STATE_CHANGED", "DISPATCH_RULE_INVALID_TRANSITION", "DISPATCH_RELEASE_CHANGED", "DISPATCH_OPERATION_UNAVAILABLE", "DISPATCH_RULE_RISK_UNSUPPORTED", "DISPATCH_SUBJECT_MISMATCH", "DISPATCH_OBSERVATION_CONFLICT", "DISPATCH_SHADOW_CONFLICT", "DISPATCH_SHADOW_ACTION_CONFLICT", "DISPATCH_SHADOW_RULE_NOT_ACTIVE", "DISPATCH_SHADOW_COMPARISON_CONFLICT", "DISPATCH_PROMOTION_RULE_NOT_SHADOW", "DISPATCH_PROMOTION_EVALUATION_UNAVAILABLE"].includes(code) || code.startsWith("OPERATION_UNAVAILABLE:") ? 409 : ["TASK_ARCHIVED", "ARTIFACT_EXPIRED", "OFFICE_DISABLED", "BRAIN_V2_DISABLED"].includes(code) ? ["OFFICE_DISABLED", "BRAIN_V2_DISABLED"].includes(code) ? 503 : 410 : code === "PREVIEW_UNSUPPORTED" ? 415 : code === "REQUEST_TOO_LARGE" || code === "DISPATCH_REQUEST_TOO_LARGE" ? 413 : code === "TARGET_UNKNOWN" || code === "TEST_PARAMETER_UNSUPPORTED" ? 422 : code.startsWith("INVALID_") || code.startsWith("UNKNOWN_") || code === "REGISTRATION_SECRET_TOO_SHORT" || code === "INVALID_JSON_BODY" || code === "MISSING_IDEMPOTENCY_KEY" || code === "INVALID_COMMAND_FAILURE" || code.startsWith("MISSING_OPERATION_PARAMETER") || code === "MISSING_SOURCE_INTENT_KEY" || code === "MISSING_SOURCE_INTENT_REF" || code === "CONTRACT_UPGRADE_REQUIRED" || code === "MCP_METHOD_NOT_FOUND" || code === "REVISION_REQUIRED" || code === "BRAIN_V2_REQUIRED" || code.includes("must be") || code === "WORKSPACE_CONFLICT" || code === "INVALID_COMMAND" || code === "TASK_TYPE_CAPABILITY_MISMATCH" || ["WORKSPACE_REQUIRED_FOR_CODEX", "WORKSPACE_REQUIRED_FOR_OPENCODE", "WORKSPACE_REQUIRED_FOR_CLAUDE"].includes(code) || code.startsWith("INVALID_DISPATCH_") || ["DISPATCH_OBSERVATION_SOURCE_INVALID", "DISPATCH_OBSERVATION_NOT_SINGLE_ACTION", "DISPATCH_LABEL_SOURCE_INVALID", "DISPATCH_LABEL_EVIDENCE_REQUIRED", "DISPATCH_EVALUATION_THRESHOLD_INVALID", "DISPATCH_EVALUATION_EVIDENCE_INVALID", "DISPATCH_DEGRADATION_WINDOW_INVALID"].includes(code) ? 400 : 500;
+      return writeJson(response, workerInstallerStatus.get(code) ?? status, { ...errorBody(code, code, details), requestId: requestId(request) }), true;
     }
   };
 

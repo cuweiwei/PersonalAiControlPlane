@@ -22,58 +22,34 @@ npm start
 
 窄螢幕可用單欄任務清單與行內成果預覽。鍵盤使用 Tab 移動，Enter 開啟連結或送出搜尋；即時更新中斷時，已載入資料仍可查閱並可手動更新。
 
-## Worker enrollment
+## 安裝 Worker
 
-Worker 由裝置主動連到 Control Plane；server 不主動連入裝置。
+1. 使用 PA 擁有者帳號開啟「執行裝置 → 新增裝置」，選擇 Windows 或 macOS，下載短效安裝檔。
+2. 在要加入的裝置開啟安裝檔。Windows 開啟 `.cmd`。macOS 解壓 ZIP，再開啟 `.command`。第一次啟用開機回報時，作業系統會要求管理員核准。安裝器會準備 Node.js、Worker 程式與使用者背景服務，並帶入 PA 網址和這台裝置的配對授權。
+3. 回到「執行裝置」看狀態。「開機回報在線」表示已收到系統開機回報。登入後，Worker 開始回報心跳與工具的可用狀態。工具就緒且已授權時可接受工作。
 
-macOS Worker 可直接使用一鍵安裝腳本。腳本會在使用者目錄準備 source 與 Node.js 22.19+、安裝依賴及 Cua Driver、建立 Worker 與 driver LaunchAgent 並立即啟動：
+macOS 的使用者工具在登入後執行，Windows 使用互動使用者排程。兩個平台的開機回報都需要作業系統已開機、機器未睡眠，而且可以連到 PA。正式 PA 走 Tailscale，Windows 要在登入前連線需使用 Run unattended，Mac GUI 版 Tailscale 則要等登入後才連線。如下載檔已過期，從 PA 重新下載。有效的既有裝置重裝會保留身分、資料及工作區。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/main/packaging/macos/install-worker.sh | bash
-```
+| 工具 | 自動偵測資訊 |
+| --- | --- |
+| OpenCode 2 | 原生 CLI 版本和已登錄工作區的 agents，沿用本機模型及帳號 |
+| Codex | 原生 CLI 和登入狀態，沿用本機設定 |
+| Claude Code | 原生 CLI 和登入狀態，支援文字結果 |
+| Ollama | 本機 `127.0.0.1:11434` 的模型 API |
+| LM Studio | 本機 `127.0.0.1:1234/v1` 的模型 API |
+| oMLX | 受支援 Apple Silicon Mac 上的本機 `127.0.0.1:8000/v1` 模型 API |
 
-預設連線到 `https://gnest.taila77e5f.ts.net`；若要指定其他 origin，可在同一個腳本命令後以 `bash -s -- "https://example.invalid"` 傳入。第一次需在 macOS 系統設定核准 CuaDriver.app 的 Accessibility 與 Screen Recording。啟動後到 Control Web → Workers → Pending enrollment 按 Approve，並對 `computer.use` 執行 Grant。重跑腳本會沿用既有 Worker identity 和 Cua Driver。
+工具本身需要已安裝，並依各自的設定登入、啟動服務或下載模型。新增裝置時會準備 `pai-default`，供工具使用專用工作區。OpenCode 與 Codex 的程式碼工作使用既有能力授權。Computer Use 可在安裝時用 `PAI_CUA_ENABLED=true` 明確啟用，並依平台授予桌面權限及 `computer.use` 能力。
 
-Windows 可直接使用一鍵 PowerShell 安裝腳本。腳本會準備 source、Node.js 22.19+、依賴與 Cua Driver，為目前登入使用者註冊互動式 CUA Driver 啟動工作及 Worker Scheduled Task，不需要先手動設定 driver 路徑、named pipe 或環境變數：
-
-```powershell
-irm https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/main/packaging/windows/install-worker.ps1 | iex
-```
-
-若要停用安裝器對 CUA 的設定，可在執行前設定 `PAI_CUA_ENABLED=false`。若 driver 不存在，安裝器會從官方 CUA installer 安裝使用者態版本；已存在的 driver 不會被自動更新。CUA Driver 必須在已登入的互動桌面執行：
-
-```powershell
-$env:PAI_CUA_ENABLED = "false"
-irm https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/main/packaging/windows/install-worker.ps1 | iex
-```
-
-重跑安裝器會沿用既有 Worker identity；到 Control Web → Workers 按 Approve（僅新 identity 需要），並對 `computer.use` capability 執行 Grant。
-
-Linux x86_64/arm64 Worker 可使用一鍵 Bash 安裝器；CUA Driver 桌面控制目前要求支援的 x86_64 圖形 session。腳本會建立 systemd user services，不啟用 linger，也不以 root 執行桌面 driver：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/main/packaging/linux/install-worker.sh | bash
-```
-
-Linux CUA 需在登入中的圖形桌面執行，並具有 X11/XWayland 或受支援的 Wayland session 與 AT-SPI 2。Debian/Ubuntu 缺少 `libxi6`、`at-spi2-core` 時，安裝器會透過 sudo 安裝；其他發行版若健康檢查失敗，依 `cua-driver doctor` 提示安裝對應 runtime package。使用 `journalctl --user -u cua-driver.service -u personal-ai-worker.service` 查看日誌。
-
-腳本預設連線到 `https://gnest.taila77e5f.ts.net`，使用 `%LOCALAPPDATA%\.personal-ai-worker` 保存 Worker runtime data，登入後會自動啟動。只有尚未核准的全新 identity 需要到 Control Web → Workers → Pending enrollment 按 Approve；重跑腳本會更新 source、依賴與 Scheduled Task，但沿用既有 Worker identity。啟動錯誤會寫入 `%LOCALAPPDATA%\.personal-ai-worker\logs\worker.log`。
+使用命令安裝或加入 Linux 時，沿用「新增裝置」提供的指令和 Pending enrollment 流程。macOS 憑證由 Keychain 保存，Windows 憑證由互動帳號的 DPAPI 保存。被移除的 Worker 憑證會失效；如要重新加入，先在原裝置明確執行 `reset`，再依新增裝置流程配對。手動安裝適合本機開發環境。
 
 ```bash
 npm run worker:cli -- enroll --origin http://127.0.0.1:8080
-# 在 Control Web → Workers → Pending Registration 按 Approve
-npm run worker:cli -- enroll --origin http://127.0.0.1:8080
-npm run worker:cli -- status --origin http://127.0.0.1:8080
+# 在 PA 核准提出申請的裝置後啟動
 npm run worker:cli -- start --origin http://127.0.0.1:8080
+npm run worker:cli -- status --origin http://127.0.0.1:8080
 ```
 
-正式 Worker 預設將 bearer token 放在 macOS Keychain，Windows 使用目前登入使用者的 DPAPI；`PAI_WORKER_CREDENTIAL_BACKEND=file` 僅供本機測試。registration secret 也使用相同 credential backend。若 Control Plane 移除 Worker，Agent 會進入 terminal removed 狀態，不會用舊 token 重連；明確執行 `reset` 會清除本地 credential、enrollment 與 runtime DB，之後必須重新 owner approve：
-
-```bash
-npm run worker:cli -- reset
-```
-
-Workers 頁將 enrollment 與已註冊 Worker 分開，提供 Online／Needs attention／Drained 篩選、詳細連線/派工/活動投影、Rename、Drain/Resume、能力 Grant/Revoke 與永久 Remove。Remove 會在仍有活動中的 attempt 時回 `409 WORKER_BUSY`，並保留 task/attempt 歷史；重試是冪等的。若部署環境將 `PAI_REQUIRE_STEP_UP=true`，Remove、能力變更與 enrollment 清除需由前置身份層帶入短期 `x-step-up-assertion`，Control Plane 不自行保存 assertion。
 
 ## 啟用執行能力
 

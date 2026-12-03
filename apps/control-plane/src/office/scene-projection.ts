@@ -7,7 +7,7 @@ type WorkerTool = { name: string; runtime?: string; capabilities: Row[]; models:
 const parse = (value: unknown): Row => { try { return JSON.parse(String(value ?? "{}")); } catch { return {}; } };
 const activity = (state: OfficeActivity["state"], reason: string): OfficeActivity => ({ state, reason, activeCount: 0 });
 const priority: Record<OfficeActivity["state"], number> = { UNKNOWN: 9, ERROR: 8, WORKING: 7, PLANNING: 7, REVIEWING: 7, DELIVERING: 6, WAITING: 5, OFFLINE: 4, IDLE: 0 };
-const toolNames: Record<string, string> = { ollama: "Ollama", opencode: "OpenCode", omlx: "oMLX", lmstudio: "LM Studio", codex: "Codex", python: "Python", "cua-driver": "Computer Use", "computer.use": "Computer Use", command: "Command" };
+const toolNames: Record<string, string> = { ollama: "Ollama", opencode: "OpenCode", omlx: "oMLX", lmstudio: "LM Studio", codex: "Codex", claude: "Claude Code", python: "Python", "cua-driver": "Computer Use", "computer.use": "Computer Use", command: "Command" };
 const ready = (row: Row) => row.status === "READY" || row.status === "HEALTHY";
 const runtimeId = (value: unknown) => typeof value === "string" && value !== "" && value !== "auto" ? value : undefined;
 
@@ -30,7 +30,7 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
   const workers = db.all<Row>(`SELECT id, name, status, enabled, drain, max_concurrency, last_heartbeat_at, last_connected_at,
     (SELECT COUNT(*) FROM task_attempts a WHERE a.worker_id = workers.id AND a.occupancy IN ('RESERVED', 'RUNNING', 'RELEASING', 'UNKNOWN')) AS occupied
     FROM workers WHERE removed_at IS NULL ORDER BY name COLLATE NOCASE, id`);
-  const reported = db.all<Row>("SELECT worker_id, capability, runtime, status, grant_status, evidence_state, verification_expires_at, superseded_at FROM worker_capabilities ORDER BY runtime, capability");
+  const reported = db.all<Row>("SELECT worker_id, capability, runtime, COALESCE(runtime_version, json_extract(descriptor_json, '$.runtimeVersion')) AS runtime_version, status, grant_status, evidence_state, verification_expires_at, superseded_at FROM worker_capabilities ORDER BY runtime, capability");
   const capabilities = reported.filter((capability) => capability.superseded_at == null && !["REVOKED", "REQUIRES_REVIEW"].includes(capability.grant_status));
   const models = db.all<Row>("SELECT worker_id, runtime, model_id, status, present FROM worker_models");
   const preferences = db.all<Row>("SELECT worker_id, mode, pause_id, pause_until, pause_indefinite FROM worker_preferences");
@@ -178,6 +178,7 @@ export function projectOfficeScene(db: ControlPlaneDatabase, officeId: string, m
       const key = runtime ? `runtime:${runtime}` : `capability:${cap.capability}`;
       const name = runtime ?? String(cap.capability);
       const tool = tools.get(key) ?? { name: Object.hasOwn(toolNames, name) ? toolNames[name] : name, runtime, capabilities: [], models: [...new Set(runtimeModels.filter((model) => model.present).map((model) => String(model.model_id)))].sort() };
+      if (runtime === "opencode" && /(?:^|\D)2\.\d+/.test(String(cap.runtime_version ?? ""))) tool.name = "OpenCode 2";
       tool.capabilities.push(cap);
       tools.set(key, tool);
     }

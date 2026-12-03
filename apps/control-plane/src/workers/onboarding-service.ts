@@ -42,10 +42,14 @@ export class OnboardingService {
     const platformKey = platform === "darwin" ? "DARWIN" : platform === "win32" ? "WIN32" : "LINUX"; const url = process.env[`PAI_WORKER_RELEASE_URL_${platformKey}`] ?? process.env.PAI_WORKER_RELEASE_URL ?? null;
     const installCommand = platform === "win32" ? "install-worker.ps1" : "install-worker.sh";
     const instructions = platform === "darwin"
-      ? ["執行一鍵 Worker 安裝腳本；安裝器會準備 CUA Driver 與登入後服務", "在 macOS 系統設定核准 Accessibility 與 Screen Recording", "到 Control Web Approve 新 Worker，並 Grant computer.use"]
+      ? ["從 PA 新增裝置下載 macOS ZIP，解壓並開啟安裝檔", "同意開機回報的管理員提示。登入後 Worker 會回報本機工具"]
       : platform === "win32"
-        ? ["從已登入的互動桌面執行一鍵 PowerShell 安裝腳本；安裝器會準備 CUA Driver 與互動式啟動工作", "到 Control Web Approve 新 Worker，並 Grant computer.use"]
-        : ["從已登入的 Linux 圖形桌面執行一鍵安裝腳本；安裝器會設定 CUA Driver 與 systemd user service", "CUA Driver Linux 圖形桌面目前以 x86_64 為支援基線；確認 X11/XWayland 或支援的 Wayland 桌面", "到 Control Web Approve 新 Worker，並 Grant computer.use"];
-    return { platform, onboardingId, selectedCapabilities: onboarding?.selectedCapabilities ?? [], releaseVersion: process.env.PAI_WORKER_RELEASE_VERSION ?? "2.0.0", downloadUrl: url, origin: process.env.PAI_CONTROL_PLANE_ORIGIN ?? null, checks: ["node_version", "worker_executable", "control_plane_origin", ...(platform === "linux" ? ["graphical_session", "systemd_user"] : []), ...(platform === "darwin" ? ["macos_privacy_permissions"] : [])], installCommand, instructions };
+        ? ["從 PA 新增裝置下載 Windows .cmd，在目前登入的帳號開啟", "同意開機回報的管理員提示。登入後 Worker 會回報本機工具"]
+        : ["執行安裝命令，安裝器會設定 systemd 使用者服務", "到 PA 核准此裝置，等待首次心跳"];
+    if (Array.isArray(onboarding?.selectedCapabilities) && onboarding.selectedCapabilities.includes("computer.use")) {
+      if (platform === "linux") instructions.push("Linux 的 CUA Driver 以 x86_64 為支援基線，請使用支援的圖形桌面");
+      instructions.push("依平台設定 CUA Driver 與桌面權限，再由擁有者啟用 computer.use");
+    }
+    return { platform, onboardingId, selectedCapabilities: onboarding?.selectedCapabilities ?? [], releaseVersion: process.env.PAI_WORKER_RELEASE_VERSION ?? "2.0.0", downloadUrl: url, origin: process.env.PAI_CONTROL_PLANE_ENTRY_URL ?? process.env.PAI_CONTROL_PLANE_ORIGIN ?? null, checks: ["node_version", "worker_executable", "control_plane_origin", ...(platform === "linux" ? ["graphical_session", "systemd_user"] : []), ...(platform === "darwin" ? ["macos_privacy_permissions"] : [])], installCommand, instructions };
   }
 }

@@ -66,13 +66,17 @@ export class CodexExecutor implements WorkerExecutor {
   private readonly workspaces: Record<string, string>;
   private readonly executable: string;
   private readonly enabled: boolean;
+  private readonly managedWorkspaceId?: string;
+  private readonly managedWorkspaceGitReady: boolean;
   private readonly children = new Map<string, ChildProcess>();
 
-  constructor(workspaces: Record<string, string>, executable = "codex", enabled = true) {
+  constructor(workspaces: Record<string, string>, executable = "codex", enabled = true, managedWorkspaceId?: string, managedWorkspaceGitReady = true) {
     this.workspaces = workspaces;
     this.executable = executable;
     this.enabled = enabled;
-    const base = { capability: "codex", runtime: "codex", runtimeVersion: "2", status: "READY" as const, maxConcurrency: 1, properties: { workspaceIds: Object.keys(workspaces) } };
+    this.managedWorkspaceId = managedWorkspaceId;
+    this.managedWorkspaceGitReady = managedWorkspaceGitReady;
+    const base = { capability: "codex", runtime: "codex", runtimeVersion: "2", status: "UNAVAILABLE" as const, maxConcurrency: 1, properties: { workspaceIds: Object.keys(workspaces), ...(managedWorkspaceId ? { managedWorkspaceId, managedWorkspaceGitReady, managedWorkspacePrerequisite: managedWorkspaceGitReady ? "READY" : "GIT_REQUIRED" } : {}), authState: "UNKNOWN" } };
     this.descriptor = { ...base, properties: base.properties };
   }
 
@@ -80,12 +84,11 @@ export class CodexExecutor implements WorkerExecutor {
 
   async discover() {
     if (!this.enabled) return { capabilities: [], models: [] };
-    const healthy = await new Promise<boolean>((resolveResult) => {
-      const child = spawn(this.executable, ["--version"], { stdio: "ignore" });
-      child.once("error", () => resolveResult(false));
-      child.once("close", (code) => resolveResult(code === 0));
-    });
-    const descriptor = { ...this.descriptor, status: healthy ? "READY" as const : "UNAVAILABLE" as const };
+    const version = await this.runProcess(this.executable, ["--version"], process.cwd(), 5_000, "codex-discover-version").catch(() => undefined);
+    const auth = version?.code === 0 ? await this.runProcess(this.executable, ["login", "status"], process.cwd(), 5_000, "codex-discover-auth").catch(() => undefined) : undefined;
+    const loggedIn = auth?.code === 0 && !/not logged in|unauthenticated|login required/i.test(`${auth.stdout}\n${auth.stderr}`);
+    const ready = loggedIn && this.managedWorkspaceGitReady;
+    const descriptor = { ...this.descriptor, status: ready ? "READY" as const : "UNAVAILABLE" as const, properties: { ...this.descriptor.properties, authState: version?.code !== 0 || !version ? "UNAVAILABLE" : loggedIn ? "AUTHENTICATED" : "NOT_AUTHENTICATED", ...(this.managedWorkspaceId ? { managedWorkspaceGitReady: this.managedWorkspaceGitReady, managedWorkspacePrerequisite: this.managedWorkspaceGitReady ? "READY" : "GIT_REQUIRED" } : {}) }, ...(version?.code === 0 ? { runtime_version: version.stdout.trim().slice(0, 120) } : {}) };
     return { capabilities: [{ capability: "codex", runtime: "codex", status: descriptor.status, max_concurrency: 1, descriptor }], models: [] };
   }
 
@@ -185,9 +188,13 @@ export class CodexExecutor implements WorkerExecutor {
   private runProcess(executable: string, args: string[], cwd: string, timeoutMs: number, attemptId: string, signal?: AbortSignal, outputLimit = CODEX_OUTPUT_LIMIT): Promise<ProcessResult> {
     return new Promise((resolveResult, reject) => {
       if (signal?.aborted) { reject(new Error("CODEX_CANCELLED")); return; }
-      const inherited = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "CODEX_HOME", "NO_COLOR"];
+      const inherited = ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "SystemRoot", "ComSpec", "CODEX_HOME", "NO_COLOR"];
       const env = Object.fromEntries(inherited.flatMap((key) => process.env[key] === undefined ? [] : [[key, process.env[key] as string]]));
-      const child = spawn(executable, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env });
+      if (process.platform === "win32" && /\.(cmd|bat)$/i.test(executable)) { reject(new Error("CODEX_NATIVE_EXECUTABLE_REQUIRED")); return; }
+      const jsEntry = /\.(?:c|m)?js$/i.test(executable);
+      const command = jsEntry ? process.execPath : executable;
+      const commandArgs = jsEntry ? [executable, ...args] : args;
+      const child = spawn(command, commandArgs, { cwd, stdio: ["ignore", "pipe", "pipe"], env });
       this.children.set(attemptId, child);
       let stdout = "";
       let stderr = "";

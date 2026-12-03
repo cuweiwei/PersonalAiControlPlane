@@ -29,7 +29,9 @@ function setup() {
   const workerId = String(approved.workerId);
   workers.markConnected(workerId, 1_700_000_000_003);
   workers.setProtocolFeatures(workerId, ["resolved_execution_v1", "task_run_v1", "mission_execution_v1", "stop_evidence_v1", "workspace_exclusion_v1"]);
-  workers.updateCapabilities(workerId, [{ capability: "generic", status: "READY" }], 1_700_000_000_003);
+  workers.updateCapabilities(workerId, [{ capability: "generic", status: "READY", evidence_state: "VERIFIED" }], 1_700_000_000_003);
+  const capability = db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ?", workerId)!;
+  workers.grantCapability(workerId, capability.id, "owner", 1_700_000_000_003);
   const offers: Array<{ taskId: string; attemptId: string }> = [];
   const workerTransport = { isConnected: () => true, offer: (_workerId: string, task: Record<string, unknown>, attemptId: string) => { offers.push({ taskId: String(task.id), attemptId }); return true; } } as unknown as WorkerCoordinator;
   const scheduler = new ResourceScheduler(db, tasks, workers, workerTransport, events);

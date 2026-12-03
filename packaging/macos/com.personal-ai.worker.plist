@@ -31,6 +31,8 @@
     <string>REPLACE_LMSTUDIO_ENABLED</string>
     <key>PAI_OLLAMA_ENABLED</key>
     <string>REPLACE_OLLAMA_ENABLED</string>
+    <key>PAI_OPENCODE_ENABLED</key>
+    <string>REPLACE_OPENCODE_ENABLED</string>
     <key>PAI_CUA_ENABLED</key>
     <string>REPLACE_CUA_ENABLED</string>
     <key>PAI_CUA_DRIVER_EXECUTABLE</key>

@@ -1,8 +1,9 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { ControlPlaneDatabase } from "../db/database.ts";
 import { EventHub } from "../events/event-hub.ts";
 import { newWorkerToken, hashWorkerToken } from "../tasks/task-service.ts";
 import { canonicalJson, uuidv7, type JsonValue } from "../../../../packages/contracts/src/index.ts";
+import { projectBootPresence } from "./boot-presence.ts";
 
 type Row = Record<string, any>;
 function json(value: unknown, fallback: any = {}): any { try { return value === null || value === undefined ? fallback : JSON.parse(String(value)); } catch { return fallback; } }
@@ -29,6 +30,11 @@ function safeModelMetadata(value: unknown): Record<string, unknown> {
 }
 function safeDescriptor(value: unknown): Record<string, unknown> {
   const item = record(value); const properties = record(item.properties ?? item.descriptor);
+  const agents = Array.isArray(properties.agents) ? properties.agents.slice(0, 100).map((raw: unknown) => {
+    const agent = record(raw); const mode = ["primary", "subagent", "all"].includes(String(agent.mode)) ? String(agent.mode) : null;
+    const workspaceId = boundedString(agent.workspaceId, 200); const id = boundedString(agent.id, 200);
+    return workspaceId && id && mode ? { workspaceId, id, mode } : null;
+  }).filter(Boolean) : [];
   return {
     capability: boundedString(item.capability ?? item.kind, 120), runtime: boundedString(item.runtime, 120), runtimeVersion: boundedString(item.runtime_version ?? item.runtimeVersion, 80), version: boundedString(item.version, 80),
     status: boundedString(item.status, 32), maxConcurrency: boundedNumber(item.max_concurrency ?? item.maxConcurrency, 1, 256),
@@ -38,7 +44,11 @@ function safeDescriptor(value: unknown): Record<string, unknown> {
     captureScopes: Array.isArray(item.capture_scopes ?? item.captureScopes) ? (item.capture_scopes ?? item.captureScopes).slice(0, 8).map((entry: unknown) => boundedString(entry, 40)).filter(Boolean) : [],
     deliveryModes: Array.isArray(item.delivery_modes ?? item.deliveryModes) ? (item.delivery_modes ?? item.deliveryModes).slice(0, 8).map((entry: unknown) => boundedString(entry, 40)).filter(Boolean) : [],
     manifestHash: boundedString(item.manifest_hash ?? item.manifestHash, 200),
-    properties: { workspaceIds: Array.isArray(properties.workspaceIds) ? properties.workspaceIds.slice(0, 100).map((id) => boundedString(id, 200)).filter(Boolean) : [] },
+    properties: {
+      workspaceIds: Array.isArray(properties.workspaceIds) ? properties.workspaceIds.slice(0, 100).map((id) => boundedString(id, 200)).filter(Boolean) : [],
+      ...(typeof properties.localEndpoint === "boolean" ? { localEndpoint: properties.localEndpoint } : {}),
+      ...(agents.length ? { agents } : {}),
+    },
   };
 }
 function digest(value: unknown): string { return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex"); }
@@ -70,7 +80,23 @@ function heartbeatProjection(report: Record<string, any>): { system: Record<stri
   };
 }
 
-export type RegistrationResult = { registrationId: string; status: "pending" };
+export type RegistrationResult = { registrationId: string; status: "pending" | "approved" };
+
+function installWorkerToken(secret: string, workerId: string): string {
+  return `paiw_${workerId.slice(0, 8)}_${createHmac("sha256", secret).update(`install-worker:${workerId}`).digest("base64url")}`;
+}
+function crc32(data: Buffer): number {
+  let value = 0xffffffff;
+  for (const byte of data) { value ^= byte; for (let bit = 0; bit < 8; bit++) value = (value >>> 1) ^ ((value & 1) ? 0xedb88320 : 0); }
+  return (value ^ 0xffffffff) >>> 0;
+}
+function executableZip(filename: string, source: string): Buffer {
+  const name = Buffer.from(filename, "utf8"); const data = Buffer.from(source, "utf8"); const checksum = crc32(data); const flags = 0x0800;
+  const local = Buffer.alloc(30 + name.length + data.length); local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(flags, 6); local.writeUInt16LE(0, 8); local.writeUInt32LE(checksum, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(name.length, 26); local.writeUInt16LE(0, 28); name.copy(local, 30); data.copy(local, 30 + name.length);
+  const central = Buffer.alloc(46 + name.length); central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(0x0314, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(flags, 8); central.writeUInt16LE(0, 10); central.writeUInt32LE(checksum, 16); central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(name.length, 28); central.writeUInt16LE(0, 30); central.writeUInt16LE(0, 32); central.writeUInt16LE(0, 34); central.writeUInt16LE(0, 36); central.writeUInt32LE((0o100755 << 16) >>> 0, 38); central.writeUInt32LE(0, 42); name.copy(central, 46);
+  const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(0, 4); end.writeUInt16LE(0, 6); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(central.length, 12); end.writeUInt32LE(local.length, 16); end.writeUInt16LE(0, 20);
+  return Buffer.concat([local, central, end]);
+}
 
 export class WorkerService {
   readonly db: ControlPlaneDatabase;
@@ -79,14 +105,73 @@ export class WorkerService {
 
   constructor(db: ControlPlaneDatabase, events = new EventHub()) { this.db = db; this.events = events; }
 
-  register(input: { name: string; registrationSecret: string; platform: string; hostname?: string; agentVersion?: string; hardware: Record<string, JsonValue>; onboardingId?: string }, now = Date.now()): RegistrationResult {
+  register(input: { name: string; registrationSecret: string; platform: string; hostname?: string; agentVersion?: string; hardware: Record<string, JsonValue>; onboardingId?: string; installInvite?: string }, now = Date.now()): RegistrationResult {
     if (input.registrationSecret.length < 16) throw new Error("REGISTRATION_SECRET_TOO_SHORT");
+    if (input.installInvite) return this.registerWithInstallInvite(input, now);
     const id = uuidv7(now);
     if (input.onboardingId && !this.db.one("SELECT id FROM worker_onboarding WHERE id = ? AND abandoned_at IS NULL", input.onboardingId)) throw new Error("ONBOARDING_NOT_FOUND");
     this.db.run("INSERT INTO worker_registration_requests(id, name, registration_secret_hash, platform, hostname, agent_version, hardware_json, status, expires_at, created_at, onboarding_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)", id, input.name, safeTokenHash(input.registrationSecret), input.platform, input.hostname ?? null, input.agentVersion ?? null, JSON.stringify(safeHardware(input.hardware)), now + 10 * 60_000, now, input.onboardingId ?? null);
     this.appendAudit("worker", "worker.registration.created", null, { registrationId: id, name: input.name, platform: input.platform }, now);
     this.events.publish({ type: "registration.created", registrationId: id });
     return { registrationId: id, status: "pending" };
+  }
+
+  private registerWithInstallInvite(input: { name: string; registrationSecret: string; platform: string; hostname?: string; agentVersion?: string; hardware: Record<string, JsonValue>; onboardingId?: string; installInvite?: string }, now: number): RegistrationResult {
+    const inviteHash = safeTokenHash(String(input.installInvite));
+    const invite = this.db.one<Row>("SELECT * FROM worker_install_invites WHERE token_hash = ?", inviteHash);
+    if (!invite || Number(invite.expires_at) <= now) throw new Error("WORKER_INSTALL_INVITE_EXPIRED");
+    if (String(invite.platform) !== input.platform) throw new Error("WORKER_INSTALL_INVITE_PLATFORM_MISMATCH");
+    if (invite.registration_id) {
+      const prior = this.db.one<Row>("SELECT id, registration_secret_hash, platform, status FROM worker_registration_requests WHERE id = ?", invite.registration_id);
+      if (!prior || !sameSecret(input.registrationSecret, String(prior.registration_secret_hash)) || prior.platform !== input.platform) throw new Error("WORKER_INSTALL_INVITE_ALREADY_USED");
+      return { registrationId: String(prior.id), status: "approved" };
+    }
+    const id = uuidv7(now); const workerId = uuidv7(now); const token = installWorkerToken(input.registrationSecret, workerId); let registrationResultId = id; let idempotentRetry = false;
+    this.db.transaction(() => {
+      const current = this.db.one<Row>("SELECT registration_id, expires_at, platform FROM worker_install_invites WHERE id = ?", invite.id);
+      if (!current || Number(current.expires_at) <= now) throw new Error("WORKER_INSTALL_INVITE_EXPIRED");
+      if (String(current.platform) !== input.platform) throw new Error("WORKER_INSTALL_INVITE_PLATFORM_MISMATCH");
+      if (current.registration_id) {
+        const prior = this.db.one<Row>("SELECT id, registration_secret_hash, platform FROM worker_registration_requests WHERE id = ?", current.registration_id);
+        if (!prior || !sameSecret(input.registrationSecret, String(prior.registration_secret_hash)) || prior.platform !== input.platform) throw new Error("WORKER_INSTALL_INVITE_ALREADY_USED");
+        registrationResultId = String(prior.id); idempotentRetry = true; return;
+      }
+      const pending = this.db.one<Row>("SELECT * FROM worker_registration_requests WHERE registration_secret_hash = ? AND platform = ? AND status = 'PENDING' AND expires_at > ? ORDER BY created_at DESC LIMIT 1", safeTokenHash(input.registrationSecret), input.platform, now);
+      this.db.run("INSERT INTO workers(id, name, platform, hostname, status, enabled, agent_version, metadata_json, credential_expires_at, capability_policy_version, created_at, updated_at) VALUES (?, ?, ?, ?, 'OFFLINE', 1, ?, ?, ?, 2, ?, ?)", workerId, input.name, input.platform, input.hostname ?? null, input.agentVersion ?? null, JSON.stringify({ hardware: safeHardware(input.hardware) }), now + 90 * 24 * 60 * 60_000, now, now);
+      this.db.run("INSERT INTO worker_tokens(worker_id, token_hash, created_at) VALUES (?, ?, ?)", workerId, safeTokenHash(token), now);
+      const registrationId = pending ? String(pending.id) : id;
+      if (pending) {
+        const linked = this.db.connection.prepare("UPDATE worker_registration_requests SET status = 'APPROVED', expires_at = ?, decided_at = ?, decided_by = ?, worker_id = ?, finalized_at = NULL, install_invite_id = ? WHERE id = ? AND status = 'PENDING'").run(Number(invite.expires_at), now, invite.issued_by, workerId, invite.id, registrationId);
+        if (Number(linked.changes) !== 1) throw new Error("WORKER_INSTALL_INVITE_ALREADY_USED");
+      } else {
+        this.db.run("INSERT INTO worker_registration_requests(id, name, registration_secret_hash, platform, hostname, agent_version, hardware_json, status, expires_at, created_at, decided_at, decided_by, worker_id, finalized_at, onboarding_id, install_invite_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'APPROVED', ?, ?, ?, ?, ?, NULL, ?, ?)", id, input.name, safeTokenHash(input.registrationSecret), input.platform, input.hostname ?? null, input.agentVersion ?? null, JSON.stringify(safeHardware(input.hardware)), Number(invite.expires_at), now, now, invite.issued_by, workerId, input.onboardingId ?? null, invite.id);
+      }
+      const changed = this.db.connection.prepare("UPDATE worker_install_invites SET registration_id = ? WHERE id = ? AND registration_id IS NULL AND expires_at > ?").run(registrationId, invite.id, now);
+      if (Number(changed.changes) !== 1) throw new Error("WORKER_INSTALL_INVITE_ALREADY_USED");
+      registrationResultId = registrationId;
+    });
+    if (idempotentRetry) return { registrationId: registrationResultId, status: "approved" };
+    this.appendAudit(String(invite.issued_by), "worker.install_invite.claimed", workerId, { registrationId: registrationResultId, inviteId: invite.id, platform: input.platform }, now);
+    this.events.publish({ type: "worker.updated", workerId, status: "OFFLINE" });
+    return { registrationId: registrationResultId, status: "approved" };
+  }
+
+  createWorkerInstaller(platform: string, actor: string, origin: string, now = Date.now()): Record<string, unknown> {
+    if (!["darwin", "win32"].includes(platform)) throw new Error("INVALID_WORKER_INSTALL_PLATFORM");
+    const sourceRef = process.env.PAI_WORKER_INSTALL_SOURCE_REF ?? process.env.PAI_WORKER_SOURCE_REF ?? process.env.PAI_WORKER_REF ?? "";
+    if (!/^[a-f0-9]{40}$/i.test(sourceRef)) throw new Error("WORKER_INSTALL_SOURCE_REF_UNCONFIGURED");
+    if (!URL.canParse(origin)) throw new Error("WORKER_INSTALL_HTTPS_REQUIRED");
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== "https:" || !/^[A-Za-z0-9.:[\]-]+$/.test(parsedOrigin.hostname) || parsedOrigin.username || parsedOrigin.password) throw new Error("WORKER_INSTALL_HTTPS_REQUIRED");
+    const invite = `paii_${randomBytes(32).toString("base64url")}`; const inviteId = uuidv7(now); const expiresAt = now + 15 * 60_000;
+    this.db.run("INSERT INTO worker_install_invites(id, token_hash, platform, source_ref, issued_by, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", inviteId, safeTokenHash(invite), platform, sourceRef, actor, expiresAt, now);
+    const base = `https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/${sourceRef}/packaging`;
+    const installer = platform === "darwin" ? `#!/bin/bash\nset -euo pipefail\norigin=${JSON.stringify(parsedOrigin.origin)}\nsource_ref=${JSON.stringify(sourceRef)}\nrepository=https://github.com/cuweiwei/PersonalAiControlPlane\ninvite=${JSON.stringify(invite)}\ninvite_file=$(mktemp)\ninstaller=$(mktemp)\ntrap 'rm -f "$installer" "$invite_file"' EXIT\nprintf '%s\\n' "$invite" > "$invite_file"\nchmod 600 "$invite_file"\ncurl -fsSL '${base}/macos/install-worker.sh' -o "$installer"\nPAI_WORKER_REPOSITORY="$repository" PAI_WORKER_REF="$source_ref" PAI_WORKER_REFRESH_SOURCE=true PAI_WORKER_INSTALL_INVITE_FILE="$invite_file" bash "$installer" "$origin"\n`
+      : `@echo off\r\nsetlocal DisableDelayedExpansion\r\nset "PAI_INSTALL_ORIGIN=${parsedOrigin.origin}"\r\nset "PAI_INSTALL_SOURCE_REF=${sourceRef}"\r\nset "PAI_INSTALL_INVITE=${invite}"\r\npowershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${Buffer.from(`$ErrorActionPreference='Stop'; $base='${base}'; $repository='https://github.com/cuweiwei/PersonalAiControlPlane'; $installer=Join-Path $env:TEMP ('pai-worker-install-'+[guid]::NewGuid().ToString('N')+'.ps1'); $inviteFile=Join-Path $env:TEMP ('pai-worker-invite-'+[guid]::NewGuid().ToString('N')+'.txt'); try { [IO.File]::WriteAllText($inviteFile,$env:PAI_INSTALL_INVITE,[Text.UTF8Encoding]::new($false)); $acl=New-Object System.Security.AccessControl.FileSecurity; $acl.SetAccessRuleProtection($true,$false); $acl.SetOwner([Security.Principal.WindowsIdentity]::GetCurrent().User); $rule=New-Object System.Security.AccessControl.FileSystemAccessRule([Security.Principal.WindowsIdentity]::GetCurrent().User,'FullControl','Allow'); $acl.AddAccessRule($rule); Set-Acl -LiteralPath $inviteFile -AclObject $acl; $env:PAI_WORKER_INSTALL_INVITE_FILE=$inviteFile; $env:PAI_WORKER_REF=$env:PAI_INSTALL_SOURCE_REF; [Environment]::SetEnvironmentVariable('PAI_INSTALL_INVITE',$null,'Process'); Invoke-WebRequest -UseBasicParsing -Uri ($base+'/windows/install-worker.ps1') -OutFile $installer; & $installer -Origin $env:PAI_INSTALL_ORIGIN -Repository $repository -SourceRef $env:PAI_INSTALL_SOURCE_REF -RefreshSource 'true'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } finally { Remove-Item -LiteralPath $installer,$inviteFile -Force -ErrorAction SilentlyContinue }`, "utf16le").toString("base64")}\r\nexit /b %ERRORLEVEL%\r\n`;
+    this.appendAudit(actor, "worker.install_invite.issued", null, { inviteId, platform, sourceRef, expiresAt }, now);
+    return platform === "darwin"
+      ? { platform, filename: "install-worker-macos.zip", mediaType: "application/zip", content: executableZip("install-worker.command", installer), expiresAt: iso(expiresAt), sourceRef, origin: parsedOrigin.origin }
+      : { platform, filename: "install-worker.cmd", mediaType: "application/octet-stream", content: installer, expiresAt: iso(expiresAt), sourceRef, origin: parsedOrigin.origin };
   }
 
   pollRegistration(id: string, secret: string, now = Date.now()): Record<string, unknown> {
@@ -100,11 +185,19 @@ export class WorkerService {
     const response: Record<string, unknown> = { registrationId: id, status: String(row.status).toLowerCase(), phase, expiresAt: iso(row.expires_at) };
     if (row.status === "APPROVED") {
       response.workerId = row.worker_id;
-      const token = this.pendingTokens.get(id);
+      const invite = row.install_invite_id ? this.db.one<Row>("SELECT platform, registration_id, expires_at FROM worker_install_invites WHERE id = ?", row.install_invite_id) : undefined;
+      if (row.install_invite_id) {
+        const credential = this.db.one<Row>("SELECT w.enabled, w.removed_at, w.credential_expires_at, t.revoked_at FROM workers w LEFT JOIN worker_tokens t ON t.worker_id = w.id WHERE w.id = ?", row.worker_id);
+        if (!credential || Number(credential.enabled) !== 1 || credential.removed_at !== null && credential.removed_at !== undefined || credential.revoked_at !== null && credential.revoked_at !== undefined || credential.credential_expires_at && Number(credential.credential_expires_at) <= now) throw new Error("WORKER_CREDENTIAL_INVALID");
+      }
+      const token = row.install_invite_id && invite?.registration_id === id && Number(invite.expires_at) > now
+        ? installWorkerToken(secret, String(row.worker_id))
+        : this.pendingTokens.get(id);
       if (token) {
         response.token = token;
         this.pendingTokens.delete(id);
-        this.db.run("UPDATE worker_registration_requests SET registration_secret_hash = '', finalized_at = ? WHERE id = ?", now, id);
+        if (!row.install_invite_id) this.db.run("UPDATE worker_registration_requests SET registration_secret_hash = '', finalized_at = ? WHERE id = ?", now, id);
+        else this.db.run("UPDATE worker_registration_requests SET finalized_at = COALESCE(finalized_at, ?) WHERE id = ?", now, id);
         response.phase = "REGISTERED";
       }
     }
@@ -122,7 +215,7 @@ export class WorkerService {
     if (row.status !== "PENDING" || Number(row.expires_at) <= now) throw new Error("INVALID_REGISTRATION_STATE");
     const workerId = uuidv7(now); const token = newWorkerToken(workerId);
     this.db.transaction(() => {
-      this.db.run("INSERT INTO workers(id, name, platform, hostname, status, enabled, agent_version, metadata_json, credential_expires_at, created_at, updated_at) VALUES (?, ?, ?, ?, 'OFFLINE', 1, ?, ?, ?, ?, ?)", workerId, row.name, row.platform, row.hostname, row.agent_version, JSON.stringify({ hardware: safeHardware(json(row.hardware_json)) }), now + 90 * 24 * 60 * 60_000, now, now);
+      this.db.run("INSERT INTO workers(id, name, platform, hostname, status, enabled, agent_version, metadata_json, credential_expires_at, capability_policy_version, created_at, updated_at) VALUES (?, ?, ?, ?, 'OFFLINE', 1, ?, ?, ?, 2, ?, ?)", workerId, row.name, row.platform, row.hostname, row.agent_version, JSON.stringify({ hardware: safeHardware(json(row.hardware_json)) }), now + 90 * 24 * 60 * 60_000, now, now);
       this.db.run("INSERT INTO worker_tokens(worker_id, token_hash, created_at) VALUES (?, ?, ?)", workerId, safeTokenHash(token), now);
       this.db.run("UPDATE worker_registration_requests SET status = 'APPROVED', decided_at = ?, decided_by = ?, worker_id = ? WHERE id = ? AND status = 'PENDING'", now, actor, workerId, id);
       if (row.onboarding_id) this.db.run("UPDATE worker_onboarding SET registration_id = ?, worker_id = ?, last_step = 'CAPABILITIES', updated_at = ? WHERE id = ? AND abandoned_at IS NULL", id, workerId, now, row.onboarding_id);
@@ -188,26 +281,41 @@ export class WorkerService {
       const descriptor = value.descriptor && typeof value.descriptor === "object" ? value.descriptor : value;
       return { value, capability, runtime, descriptor: safeDescriptor(descriptor) };
     }).filter((item) => item.capability.length > 0 && item.capability.length <= 120 && (item.runtime === null || item.runtime.length <= 120));
+    const policyVersion = Number(this.db.one<Row>("SELECT capability_policy_version FROM workers WHERE id = ?", workerId)?.capability_policy_version ?? 1);
     this.db.transaction(() => {
       const existing = this.db.all<Row>("SELECT capability, runtime FROM worker_capabilities WHERE worker_id = ?", workerId);
-      for (const row of existing) if (!incoming.some((item) => item.capability === row.capability && item.runtime === (row.runtime ?? ""))) this.db.run("DELETE FROM worker_capabilities WHERE worker_id = ? AND capability = ? AND runtime = ?", workerId, row.capability, row.runtime ?? "");
+      // An omitted inventory entry is temporarily unavailable, not a revocation.
+      // Retain the row so explicit owner grants/revocations survive reconnects.
+      for (const row of existing) if (!incoming.some((item) => item.capability === row.capability && item.runtime === (row.runtime ?? ""))) this.db.run("UPDATE worker_capabilities SET status = 'UNAVAILABLE', updated_at = ? WHERE worker_id = ? AND capability = ? AND runtime = ?", now, workerId, row.capability, row.runtime ?? "");
       for (const item of incoming) {
         const value = item.value;
         const maxConcurrency = Math.max(1, Math.min(256, Math.floor(boundedNumber(value.max_concurrency ?? value.maxConcurrency, 1, 256) ?? 1)));
         const status = ["READY", "HEALTHY", "DEGRADED", "UNAVAILABLE"].includes(String(value.status ?? "READY").toUpperCase()) ? String(value.status ?? "READY").toUpperCase() : "UNAVAILABLE";
-        const descriptorIdentity = { ...item.descriptor }; for (const key of ["status", "evidence_state", "evidenceState", "verification_expires_at", "verificationExpiresAt", "verification_ref", "verificationRef", "contract_version", "contractVersion"]) delete descriptorIdentity[key];
+        const descriptorIdentity: Row = { ...item.descriptor, properties: { ...record(item.descriptor.properties) } }; for (const key of ["status", "evidence_state", "evidenceState", "verification_expires_at", "verificationExpiresAt", "verification_ref", "verificationRef", "contract_version", "contractVersion"]) delete descriptorIdentity[key];
+        // Local-endpoint verification is transient locality evidence, not a stable
+        // runtime identity change for legacy workers that begin reporting it.
+        const descriptorProperties = record(descriptorIdentity.properties); delete descriptorProperties.localEndpoint; delete descriptorProperties.agents; descriptorIdentity.properties = descriptorProperties;
         const descriptorHash = digest(descriptorIdentity);
-        const prior = this.db.one<Row>("SELECT grant_status, descriptor_hash, evidence_state, verified_at, verification_expires_at, verification_ref FROM worker_capabilities WHERE worker_id = ? AND capability = ? AND runtime IS ?", workerId, item.capability, item.runtime);
+        const prior = this.db.one<Row>("SELECT grant_status, descriptor_hash, descriptor_json, evidence_state, verified_at, verification_expires_at, verification_ref FROM worker_capabilities WHERE worker_id = ? AND capability = ? AND runtime IS ?", workerId, item.capability, item.runtime);
         const descriptorChanged = prior?.descriptor_hash && prior.descriptor_hash !== descriptorHash;
-        const grantStatus = descriptorChanged && prior.grant_status === "GRANTED" ? "REQUIRES_REVIEW" : String(prior?.grant_status ?? "DISCOVERED");
         const advertisedEvidence = String(value.evidence_state ?? value.evidenceState ?? "ADVERTISED");
         const evidenceState = ["ADVERTISED", "VERIFIED", "STALE", "REQUIRES_REVIEW"].includes(advertisedEvidence) ? advertisedEvidence : "ADVERTISED";
+        const verificationExpiresAt = evidenceState === "VERIFIED" ? Number(value.verification_expires_at ?? value.verificationExpiresAt ?? now + 30_000) : prior?.verification_expires_at ?? null;
+        const localEndpoint = record(item.descriptor.properties).localEndpoint === true;
+        const localModelRuntime = ["ollama", "lmstudio", "omlx"].includes(String(item.runtime ?? "").toLowerCase());
+        const autoGrantEligible = policyVersion >= 2 && item.capability === "llm.inference" && localModelRuntime && localEndpoint && status === "READY" && evidenceState === "VERIFIED" && Number.isFinite(verificationExpiresAt) && Number(verificationExpiresAt) > now;
+        const priorLocalEndpoint = record(json(prior?.descriptor_json, {}).properties).localEndpoint === true;
+        const localityChanged = policyVersion >= 2 && prior?.grant_status === "GRANTED" && priorLocalEndpoint && !localEndpoint;
+        const previousGrant = String(prior?.grant_status ?? "DISCOVERED");
+        let grantStatus = previousGrant;
+        if (previousGrant === "GRANTED" && (descriptorChanged || localityChanged)) grantStatus = "REQUIRES_REVIEW";
+        if (previousGrant === "DISCOVERED" && autoGrantEligible) grantStatus = "GRANTED";
         const effectiveEvidence = descriptorChanged ? "REQUIRES_REVIEW" : evidenceState;
         const verifiedAt = effectiveEvidence === "VERIFIED" ? now : prior?.verified_at ?? null;
-        const verificationExpiresAt = effectiveEvidence === "VERIFIED" ? Number(value.verification_expires_at ?? value.verificationExpiresAt ?? now + 30_000) : prior?.verification_expires_at ?? null;
+        const effectiveVerificationExpiresAt = effectiveEvidence === "VERIFIED" ? Number(value.verification_expires_at ?? value.verificationExpiresAt ?? now + 30_000) : prior?.verification_expires_at ?? null;
         const verificationRef = effectiveEvidence === "VERIFIED" ? boundedString(value.verification_ref ?? value.verificationRef ?? `worker:${workerId}:${now}`, 240) : prior?.verification_ref ?? null;
         const contractVersion = Math.max(1, Math.min(20, Math.floor(Number(value.contract_version ?? value.contractVersion ?? 1))));
-        this.db.run("INSERT INTO worker_capabilities(worker_id, capability, runtime, runtime_version, max_concurrency, descriptor_json, descriptor_hash, grant_status, superseded_at, status, updated_at, contract_version, evidence_state, verified_at, verification_expires_at, verification_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(worker_id, capability, runtime) DO UPDATE SET runtime_version = excluded.runtime_version, max_concurrency = excluded.max_concurrency, descriptor_json = excluded.descriptor_json, descriptor_hash = excluded.descriptor_hash, grant_status = excluded.grant_status, superseded_at = excluded.superseded_at, status = excluded.status, updated_at = excluded.updated_at, contract_version = excluded.contract_version, evidence_state = excluded.evidence_state, verified_at = excluded.verified_at, verification_expires_at = excluded.verification_expires_at, verification_ref = excluded.verification_ref", workerId, item.capability, item.runtime, boundedString(value.runtime_version ?? value.runtimeVersion, 80), maxConcurrency, JSON.stringify(item.descriptor), descriptorHash, grantStatus, descriptorChanged ? now : null, status, now, contractVersion, effectiveEvidence, verifiedAt, verificationExpiresAt, verificationRef);
+        this.db.run("INSERT INTO worker_capabilities(worker_id, capability, runtime, runtime_version, max_concurrency, descriptor_json, descriptor_hash, grant_status, superseded_at, status, updated_at, contract_version, evidence_state, verified_at, verification_expires_at, verification_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(worker_id, capability, runtime) DO UPDATE SET runtime_version = excluded.runtime_version, max_concurrency = excluded.max_concurrency, descriptor_json = excluded.descriptor_json, descriptor_hash = excluded.descriptor_hash, grant_status = excluded.grant_status, superseded_at = excluded.superseded_at, status = excluded.status, updated_at = excluded.updated_at, contract_version = excluded.contract_version, evidence_state = excluded.evidence_state, verified_at = excluded.verified_at, verification_expires_at = excluded.verification_expires_at, verification_ref = excluded.verification_ref", workerId, item.capability, item.runtime, boundedString(value.runtime_version ?? value.runtimeVersion, 80), maxConcurrency, JSON.stringify(item.descriptor), descriptorHash, grantStatus, descriptorChanged ? now : null, status, now, contractVersion, effectiveEvidence, verifiedAt, effectiveVerificationExpiresAt, verificationRef);
         if (item.capability === "computer.use" && item.runtime === "cua-driver") {
           const desktopEpoch = Math.max(1, Math.min(2_147_483_647, Math.floor(Number(value.desktop_epoch ?? value.desktopEpoch ?? 1))));
           const desktopKind = ["desktop", "window"].includes(String(value.desktop_kind ?? value.desktopKind)) ? String(value.desktop_kind ?? value.desktopKind) : "desktop";
@@ -434,7 +542,14 @@ export class WorkerService {
     if (!row.enabled || row.status === "DISABLED") { dispatchState = "BLOCKED"; dispatchReason = "Worker 已停用"; }
     else if (row.drain) { dispatchState = activeCount > 0 ? "DRAINING" : "DRAINED"; dispatchReason = activeCount > 0 ? "等待現有工作完成" : "已停止接收新工作"; }
     else if (connectionState !== "ONLINE") { dispatchState = "BLOCKED"; dispatchReason = connectionReason; }
-    else if (capabilities.length === 0 || !capabilities.some((capability: Row) => ["READY", "HEALTHY"].includes(String(capability.status)) && !["REVOKED", "REQUIRES_REVIEW"].includes(String(capability.grantStatus)))) { dispatchState = "BLOCKED"; dispatchReason = "尚未有可派工 capability"; }
+    else if (!capabilities.some((capability: Row) => ["READY", "HEALTHY"].includes(String(capability.status))
+      && capability.grantStatus === "GRANTED" && capability.evidenceState === "VERIFIED"
+      && (!capability.verificationExpiresAt || Date.parse(capability.verificationExpiresAt) > now))) {
+      dispatchState = "BLOCKED";
+      const needsGrant = capabilities.some((capability: Row) => ["READY", "HEALTHY"].includes(capability.status)
+        && ["DISCOVERED", "REQUIRES_REVIEW"].includes(capability.grantStatus));
+      dispatchReason = needsGrant ? "請在裝置詳細頁啟用要使用的能力" : "尚無已驗證的能力，請確認裝置上的執行器或本機模型服務已啟動";
+    }
     else if (activeCount >= maxConcurrency) { dispatchState = "BLOCKED"; dispatchReason = "已達最大併發數"; }
     const credential = this.db.one<Row>("SELECT created_at AS createdAt, revoked_at AS revokedAt FROM worker_tokens WHERE worker_id = ?", row.id);
     const credentialState = !credential ? "REMOVED" : credential.revokedAt ? "REVOKED" : row.credential_expires_at && Number(row.credential_expires_at) <= now ? "EXPIRED" : "ACTIVE";
@@ -454,6 +569,7 @@ export class WorkerService {
       cpu: json(row.cpu_json, null), memory: json(row.memory_json, null), gpu: json(row.gpu_json, null), metadata: json(row.metadata_json), maxConcurrency, runningTasks: runningCount,
       lastHeartbeatAt: iso(row.last_heartbeat_at), heartbeatAgeSeconds, createdAt: iso(row.created_at), updatedAt: iso(row.updated_at), capabilities, models,
       connection: { state: connectionState, heartbeatAgeSeconds, lastHeartbeatAt: iso(row.last_heartbeat_at), reason: connectionReason },
+      bootPresence: projectBootPresence(this.db, String(row.id), now),
       dispatch: { state: dispatchState, reason: dispatchReason, maxConcurrency },
       activity: { activeAttempts: activeCount, runningAttempts: runningCount, queuedOffers: offeredCount, liveReservations: 0, maxConcurrency },
       credential: { state: credentialState, createdAt: iso(credential?.createdAt), expiresAt: iso(row.credential_expires_at), revokedAt: iso(credential?.revokedAt) },

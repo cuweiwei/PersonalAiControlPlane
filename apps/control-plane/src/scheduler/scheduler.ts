@@ -56,6 +56,8 @@ export class ResourceScheduler {
     const candidates: Candidate[] = [];
     const reasons: Array<{ code: string; count: number; message: string }> = [];
     const required = requirement.capabilities?.length ? requirement.capabilities : [task.task_type];
+    const openCodeInput = task.task_type === "opencode" ? parse(task.payload_json, {}) : {};
+    const namedAgent = typeof openCodeInput?.agent === "string" && openCodeInput.agent.trim() ? openCodeInput.agent.trim() : null;
     if (task.execution_semantics === "platform_v2" && taskTypeCapabilityMismatch(task.task_type, required)) {
       this.updateDispatch(task, [{ code: "TASK_TYPE_CAPABILITY_MISMATCH", count: 1, message: "任務類型與要求能力不相容，已阻止派送" }], now);
       return candidates;
@@ -63,7 +65,12 @@ export class ResourceScheduler {
     for (const worker of workers) {
       const failure = this.rejectionReason(worker, task, requirement, now);
       if (failure) { reasons.push(failure); continue; }
-      const capabilities = this.db.all<Row>("SELECT * FROM worker_capabilities WHERE worker_id = ?", worker.id).filter((item) => READY_CAPABILITY.has(String(item.status)) && !["REVOKED", "REQUIRES_REVIEW"].includes(String(item.grant_status ?? "DISCOVERED")) && (task.execution_semantics !== "platform_v2" || (String(item.grant_status) === "GRANTED" && String(item.evidence_state) === "VERIFIED" && (!item.verification_expires_at || Number(item.verification_expires_at) > now))));
+      const mustBeGranted = task.execution_semantics === "platform_v2" || Number(worker.capability_policy_version) >= 2 || Boolean(namedAgent);
+      const capabilities = this.db.all<Row>("SELECT * FROM worker_capabilities WHERE worker_id = ?", worker.id).filter((item) => {
+        if (!READY_CAPABILITY.has(String(item.status)) || ["REVOKED", "REQUIRES_REVIEW"].includes(String(item.grant_status))) return false;
+        return !mustBeGranted || (item.grant_status === "GRANTED" && item.evidence_state === "VERIFIED"
+          && (item.verification_expires_at == null || Number(item.verification_expires_at) > now));
+      });
       const preference = requirement.preferenceId ? this.db.one<Row>("SELECT * FROM model_preferences WHERE id = ? AND deleted_at IS NULL", requirement.preferenceId) : undefined;
       const preferenceTargets = preference ? parse(preference.targets_json, []) as Array<Record<string, unknown>> : [];
       const capability = capabilities.find((item) => {
@@ -80,6 +87,16 @@ export class ResourceScheduler {
       if (task.task_type === "llm.inference" && !model) { reasons.push({ code: requirement.model?.mode === "required" ? "MODEL_UNAVAILABLE" : "RUNTIME_UNAVAILABLE", count: 1, message: requirement.model?.mode === "required" ? "指定模型目前無法使用" : "沒有可用的模型" }); continue; }
       const workspaceId = requirement.workspaceId ?? null;
       if (workspaceId && !this.hasWorkspace(worker.id, workspaceId, capability)) { reasons.push({ code: "WORKSPACE_MISSING", count: 1, message: "此裝置找不到專案" }); continue; }
+      if (namedAgent) {
+        const agents = parse(capability.descriptor_json, {}).properties?.agents;
+        const mode = openCodeInput.agent_mode ?? "primary";
+        const available = requirement.workerId === worker.id && workspaceId && capability.capability === "opencode"
+          && Array.isArray(agents) && agents.some((agent: Row) => agent.id === namedAgent && agent.workspaceId === workspaceId && ["all", mode].includes(agent.mode));
+        if (!available) {
+          reasons.push({ code: "OPENCODE_AGENT_UNAVAILABLE", count: 1, message: "指定裝置的 OpenCode 工作區目前未回報此 agent" });
+          continue;
+        }
+      }
       const active = this.activeCount(worker.id);
       const memory = parse(worker.memory_json, {});
       const availableMemory = Number(memory.availableForTasksMb ?? memory.available_for_tasks_mb ?? memory.freeMb ?? memory.free_mb);
@@ -101,7 +118,7 @@ export class ResourceScheduler {
     if (task.task_type === "computer.use" && (!Array.isArray(features) || !features.includes("computer_session_v1"))) return { code: "WORKER_UPDATE_REQUIRED", count: 1, message: "Worker 需要更新才能執行 computer.use" };
     if (task.execution_semantics === "platform_v2" || task.owner_kind === "MISSION" || (Array.isArray(features) && features.length > 0)) {
       const requiredFeatures = new Set(["resolved_execution_v1", "task_run_v1"]);
-      if (task.task_type === "codex" || task.task_type === "opencode") requiredFeatures.add("workspace_inventory_v1");
+      if (task.task_type === "codex" || task.task_type === "opencode" || task.task_type === "claude") requiredFeatures.add("workspace_inventory_v1");
       if (task.owner_kind === "MISSION") {
         requiredFeatures.add("mission_execution_v1");
         requiredFeatures.add("stop_evidence_v1");
@@ -183,7 +200,7 @@ export class ResourceScheduler {
     }
     const grouped = new Map<string, { code: string; count: number; message: string }>();
     for (const failure of failures) grouped.set(failure.code, { ...failure, count: (grouped.get(failure.code)?.count ?? 0) + failure.count });
-    const reasons = [...grouped.values()]; const priority = ["TASK_TYPE_CAPABILITY_MISMATCH", "WORKER_UPDATE_REQUIRED", "WORKER_DISABLED", "WORKER_OFFLINE", "WORKSPACE_MISSING", "CAPABILITY_UNAVAILABLE", "RUNTIME_UNAVAILABLE", "MODEL_UNAVAILABLE", "RESOURCE_UNKNOWN", "INSUFFICIENT_RESOURCES", "PAUSED", "IDLE_REQUIRED", "CAPACITY_BUSY", "NO_CANDIDATE"];
+    const reasons = [...grouped.values()]; const priority = ["TASK_TYPE_CAPABILITY_MISMATCH", "WORKER_UPDATE_REQUIRED", "WORKER_DISABLED", "WORKER_OFFLINE", "WORKSPACE_MISSING", "OPENCODE_AGENT_UNAVAILABLE", "CAPABILITY_UNAVAILABLE", "RUNTIME_UNAVAILABLE", "MODEL_UNAVAILABLE", "RESOURCE_UNKNOWN", "INSUFFICIENT_RESOURCES", "PAUSED", "IDLE_REQUIRED", "CAPACITY_BUSY", "NO_CANDIDATE"];
     reasons.sort((left, right) => priority.indexOf(left.code) - priority.indexOf(right.code));
     const primary = reasons[0]; const hash = safeHash({ primary: primary.code, reasons: reasons.map(({ code, count }) => ({ code, count })) });
     const previous = this.db.one<Row>("SELECT * FROM task_dispatch_state WHERE task_id = ?", task.id);

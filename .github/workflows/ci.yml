@@ -48,6 +48,7 @@ jobs:
           context: .
           platforms: linux/amd64
           push: true
+          build-args: VITE_PAI_WORKER_REF=${{ github.sha }}
           tags: ghcr.io/${{ github.repository_owner }}/personal-ai-control-plane:sha-${{ github.sha }}
           labels: org.opencontainers.image.revision=${{ github.sha }}
       - name: Generate release manifest

@@ -53,7 +53,7 @@ test("registration approval, capability scheduling, execution fencing, and callb
   assert.equal(enrolled.workerId, approved.workerId);
   assert.equal(typeof enrolled.token, "string");
   workers.markConnected(approved.workerId as string, now + 3);
-  workers.updateCapabilities(approved.workerId as string, [{ capability: "llm.inference", runtime: "ollama", status: "READY" }], now + 3);
+  workers.updateCapabilities(approved.workerId as string, [{ capability: "llm.inference", runtime: "ollama", status: "READY", evidence_state: "VERIFIED", properties: { localEndpoint: true } }], now + 3);
   workers.updateModels(approved.workerId as string, [{ runtime: "ollama", id: "qwen3.5-27b", status: "ready" }], now + 3);
 
   const created = tasks.create(taskInput(), now + 4);
@@ -79,7 +79,9 @@ test("worker failure is retried as a new fenced attempt and stale workers requeu
   const approved = workers.approveRegistration(registration.registrationId, "owner", base + 1);
   workers.pollRegistration(registration.registrationId, "registration-secret-abcdef", base + 2);
   workers.markConnected(approved.workerId as string, base + 3);
-  workers.updateCapabilities(approved.workerId as string, [{ capability: "generic", status: "READY" }], base + 3);
+  workers.updateCapabilities(approved.workerId as string, [{ capability: "generic", status: "READY", evidence_state: "VERIFIED" }], base + 3);
+  const capability = db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ?", approved.workerId)!;
+  workers.grantCapability(String(approved.workerId), capability.id, "owner", base + 3);
   const created = tasks.create(taskInput({ taskType: "generic", execution: { capabilities: ["generic"], runtime: "auto", resources: {} } }), base + 4);
   assert.equal(scheduler.tick(base + 5), 1);
   const first = offers.at(-1)!;
@@ -112,9 +114,10 @@ test("worker removal is busy-safe, purges credentials/inventory, and preserves h
   workers.updateModels(workerId, [{ runtime: "local", id: "demo", status: "ready" }], base + 3);
   const capabilityId = Number(db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ?", workerId)?.id);
   db.run("UPDATE worker_capabilities SET grant_status = 'GRANTED' WHERE id = ?", capabilityId);
-  workers.updateCapabilities(workerId, [{ capability: "generic", runtime: "local", status: "READY", descriptor: { version: 2 } }], base + 4);
+  workers.updateCapabilities(workerId, [{ capability: "generic", runtime: "local", status: "READY", evidence_state: "VERIFIED", descriptor: { version: 2 } }], base + 4);
   assert.equal((workers.getWorker(workerId) as any)?.capabilities?.[0]?.grantStatus, "REQUIRES_REVIEW");
   workers.grantCapability(workerId, capabilityId, "owner", base + 4);
+  workers.updateCapabilities(workerId, [{ capability: "generic", runtime: "local", status: "READY", evidence_state: "VERIFIED", descriptor: { version: 2 } }], base + 4);
   const created = tasks.create(taskInput({ taskType: "generic", execution: { capabilities: ["generic"], runtime: "auto", resources: {} } }), base + 4);
   assert.equal(scheduler.tick(base + 5), 1);
   assert.throws(() => workers.remove(workerId, "owner", base + 6), /WORKER_BUSY/);

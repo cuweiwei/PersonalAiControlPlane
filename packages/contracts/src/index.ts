@@ -4,7 +4,7 @@ export type JsonValue = null | boolean | number | string | JsonValue[] | { [key:
 
 export * from "./dispatch.ts";
 
-export const TASK_TYPES = ["llm.inference", "codex", "opencode", "python", "command", "computer.use", "generic"] as const;
+export const TASK_TYPES = ["llm.inference", "codex", "opencode", "claude", "python", "command", "computer.use", "generic"] as const;
 export type TaskType = (typeof TASK_TYPES)[number];
 export const TASK_STATES = ["QUEUED", "ASSIGNED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"] as const;
 export type TaskState = (typeof TASK_STATES)[number];
@@ -149,6 +149,7 @@ export function parseCreateTaskInput(value: unknown, defaults: { timeoutSeconds?
   const legacyWorkspace = isRecord(payload) ? optionalString(payload.workspace_id, "payload.workspace_id") : undefined;
   const executionWorkspace = optionalString(executionRaw.workspace_id, "execution.workspace_id");
   if (legacyWorkspace && executionWorkspace && legacyWorkspace !== executionWorkspace) throw new Error("WORKSPACE_CONFLICT");
+  if (taskType === "claude" && !legacyWorkspace && !executionWorkspace) throw new Error("WORKSPACE_REQUIRED_FOR_CLAUDE");
   let sourceRef: TaskSourceRef | null | undefined;
   if (value.source_ref !== undefined && value.source_ref !== null) {
     if (!isRecord(value.source_ref)) throw new Error("source_ref must be an object");
@@ -192,6 +193,11 @@ export function parseTaskContractV2Input(value: unknown, defaults: { timeoutSeco
   const title = stringValue(value.title ?? instruction.slice(0, 1_000), "title", 1_000);
   const input = value.input ?? {};
   if (!isRecord(input)) throw new Error("input must be an object");
+  if (taskType === "opencode") {
+    if (input.agent !== undefined && (typeof input.agent !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_./:-]{0,199}$/.test(input.agent))) throw new Error("OPENCODE_AGENT_INVALID");
+    if (input.agent_mode !== undefined && input.agent_mode !== "primary" && input.agent_mode !== "subagent") throw new Error("OPENCODE_AGENT_MODE_INVALID");
+    if (input.agent_mode !== undefined && input.agent === undefined) throw new Error("OPENCODE_AGENT_REQUIRED_FOR_MODE");
+  }
   const requirementsRaw = value.requirements;
   if (!isRecord(requirementsRaw)) throw new Error("requirements must be an object");
   rejectUnknown(requirementsRaw, ["capabilities_all", "runtime", "model", "workspace_ref", "data_policy_ref", "os", "resources", "required_worker", "preferred_worker"], "requirements");
@@ -237,7 +243,12 @@ export function parseTaskContractV2Input(value: unknown, defaults: { timeoutSeco
   const workspaceRef = optionalString(requirementsRaw.workspace_ref, "requirements.workspace_ref") ?? undefined;
   if (taskType === "codex" && !workspaceRef) throw new Error("WORKSPACE_REQUIRED_FOR_CODEX");
   if (taskType === "opencode" && !workspaceRef) throw new Error("WORKSPACE_REQUIRED_FOR_OPENCODE");
+  if (taskType === "claude" && !workspaceRef) throw new Error("WORKSPACE_REQUIRED_FOR_CLAUDE");
   const requiredWorker = optionalString(requirementsRaw.required_worker, "requirements.required_worker") ?? undefined;
+  if (taskType === "opencode" && input.agent !== undefined) {
+    if (!requiredWorker) throw new Error("OPENCODE_NAMED_AGENT_REQUIRES_WORKER");
+    if (input.workspace_id !== undefined && input.workspace_id !== workspaceRef) throw new Error("OPENCODE_AGENT_WORKSPACE_MISMATCH");
+  }
   const preferredWorker = optionalString(requirementsRaw.preferred_worker, "requirements.preferred_worker") ?? undefined;
   const criteriaRaw = value.criteria ?? [];
   if (!Array.isArray(criteriaRaw) || criteriaRaw.length > 100) throw new Error("criteria is invalid");
@@ -276,12 +287,12 @@ export function parseTaskContractV2Input(value: unknown, defaults: { timeoutSeco
   return { schemaVersion: 2, executionSemantics: "platform_v2", idempotencyKey, sourceIntentRef, source, title, taskType, instruction, context: {}, payload: input as Record<string, JsonValue>, execution: { capabilities, workerId: requiredWorker ?? null, runtime: runtime ?? "auto", model, resources, workspaceId: workspaceRef, preferenceId: null }, limits: { timeoutSeconds, maxAttempts }, priority, inputArtifactIds: inputArtifactIds as string[], correlationId: typeof value.conversation_ref === "string" ? value.conversation_ref : null, sourceRef: null, groupId: null, parentTaskId: null, requirements, criteria, retryPolicy: { maxAttempts, effectClass }, queueDeadlineAt, approvalRef, workRef, conversationRef: typeof value.conversation_ref === "string" ? value.conversation_ref : null };
 }
 
-export function parseRegistrationInput(value: unknown): { name: string; registrationSecret: string; platform: string; hostname?: string; agentVersion?: string; onboardingId?: string; hardware: Record<string, JsonValue>; capabilities?: Record<string, JsonValue>[]; models?: Record<string, JsonValue>[] } {
+export function parseRegistrationInput(value: unknown): { name: string; registrationSecret: string; platform: string; hostname?: string; agentVersion?: string; onboardingId?: string; installInvite?: string; hardware: Record<string, JsonValue>; capabilities?: Record<string, JsonValue>[]; models?: Record<string, JsonValue>[] } {
   if (!isRecord(value)) throw new Error("request body must be an object");
-  rejectUnknown(value, ["name", "registration_secret", "platform", "hostname", "agent_version", "onboarding_id", "hardware", "capabilities", "models"], "request");
+  rejectUnknown(value, ["name", "registration_secret", "platform", "hostname", "agent_version", "onboarding_id", "install_invite", "hardware", "capabilities", "models"], "request");
   const hardware = value.hardware ?? {};
   if (!isRecord(hardware)) throw new Error("hardware must be an object");
-  return { name: stringValue(value.name, "name", 200), registrationSecret: stringValue(value.registration_secret, "registration_secret", 500), platform: stringValue(value.platform, "platform", 80), hostname: optionalString(value.hostname, "hostname") ?? undefined, agentVersion: optionalString(value.agent_version, "agent_version") ?? undefined, onboardingId: optionalString(value.onboarding_id, "onboarding_id") ?? undefined, hardware: hardware as Record<string, JsonValue>, capabilities: Array.isArray(value.capabilities) ? value.capabilities as Record<string, JsonValue>[] : undefined, models: Array.isArray(value.models) ? value.models as Record<string, JsonValue>[] : undefined };
+  return { name: stringValue(value.name, "name", 200), registrationSecret: stringValue(value.registration_secret, "registration_secret", 500), platform: stringValue(value.platform, "platform", 80), hostname: optionalString(value.hostname, "hostname") ?? undefined, agentVersion: optionalString(value.agent_version, "agent_version") ?? undefined, onboardingId: optionalString(value.onboarding_id, "onboarding_id") ?? undefined, installInvite: optionalString(value.install_invite, "install_invite") ?? undefined, hardware: hardware as Record<string, JsonValue>, capabilities: Array.isArray(value.capabilities) ? value.capabilities as Record<string, JsonValue>[] : undefined, models: Array.isArray(value.models) ? value.models as Record<string, JsonValue>[] : undefined };
 }
 
 export const priorityNumber: Record<TaskPriority, number> = { low: 20, normal: 50, high: 80 };

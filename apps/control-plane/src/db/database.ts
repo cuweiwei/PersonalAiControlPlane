@@ -140,10 +140,16 @@ CREATE TABLE IF NOT EXISTS workers (
   last_assigned_at INTEGER,
   credential_expires_at INTEGER,
   last_error_code TEXT,
+  capability_policy_version INTEGER NOT NULL DEFAULT 1,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_workers_status ON workers(status, enabled, drain);
+
+CREATE TABLE IF NOT EXISTS worker_boot_presence (
+  worker_id TEXT PRIMARY KEY REFERENCES workers(id) ON DELETE CASCADE,
+  last_seen_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS worker_tokens (
   worker_id TEXT PRIMARY KEY REFERENCES workers(id),
@@ -170,6 +176,18 @@ CREATE TABLE IF NOT EXISTS worker_registration_requests (
   onboarding_id TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_registration_status ON worker_registration_requests(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS worker_install_invites (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  issued_by TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  registration_id TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worker_install_invites_expiry ON worker_install_invites(expires_at);
 
 CREATE TABLE IF NOT EXISTS worker_capabilities (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -305,6 +323,7 @@ CREATE TABLE IF NOT EXISTS system_health (
   status TEXT NOT NULL,
   latency_ms INTEGER,
   message TEXT,
+  memory_integration_configured INTEGER,
   checked_at INTEGER NOT NULL
 );
 
@@ -552,11 +571,13 @@ export class ControlPlaneDatabase {
       // projection was introduced. Keep this migration additive and idempotent.
       ensureColumn("workers", "credential_expires_at", "INTEGER");
       ensureColumn("workers", "last_error_code", "TEXT");
+      ensureColumn("workers", "capability_policy_version", "INTEGER NOT NULL DEFAULT 1");
       ensureColumn("worker_capabilities", "descriptor_hash", "TEXT");
       ensureColumn("worker_capabilities", "grant_status", "TEXT NOT NULL DEFAULT 'DISCOVERED'");
       ensureColumn("worker_capabilities", "superseded_at", "INTEGER");
       ensureColumn("worker_registration_requests", "finalized_at", "INTEGER");
       ensureColumn("worker_registration_requests", "onboarding_id", "TEXT");
+      ensureColumn("worker_registration_requests", "install_invite_id", "TEXT");
       ensureColumn("tasks", "created_seq", "INTEGER");
       ensureColumn("tasks", "current_run_id", "TEXT");
       ensureColumn("tasks", "revision", "INTEGER NOT NULL DEFAULT 1");
@@ -597,6 +618,7 @@ export class ControlPlaneDatabase {
       ensureColumn("worker_models", "present", "INTEGER NOT NULL DEFAULT 1");
       ensureColumn("worker_models", "last_seen_at", "INTEGER");
       ensureColumn("systems", "entry_url", "TEXT");
+      ensureColumn("system_health", "memory_integration_configured", "INTEGER");
       ensureColumn("worker_workspaces", "resource_id", "TEXT");
       ensureColumn("operation_receipts", "retain_until", "INTEGER");
       ensureColumn("artifacts", "owner_scope_json", "TEXT");

@@ -57,8 +57,10 @@ test("canonical v2 flow enrolls a worker, dispatches over WS, and records result
     await new Promise<void>((resolve, reject) => { socket.once("open", () => resolve()); socket.once("error", reject); });
     socket.send(JSON.stringify({ type: "hello", protocol_version: 2, worker_id: enrollment.workerId }));
     await waitFor(messages, "hello.ack");
-    socket.send(JSON.stringify({ type: "capabilities.update", capabilities: [{ capability: "generic", status: "READY" }] }));
+    socket.send(JSON.stringify({ type: "capabilities.update", capabilities: [{ capability: "generic", status: "READY", evidence_state: "VERIFIED" }] }));
     for (let index = 0; index < 100; index += 1) { if (db.one("SELECT id FROM worker_capabilities WHERE worker_id = ?", enrollment.workerId)) break; await new Promise((resolve) => setTimeout(resolve, 10)); }
+    const capability = db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ?", enrollment.workerId)!;
+    workers.grantCapability(String(enrollment.workerId), capability.id);
     const task = tasks.create({ source: "hermes", title: "E2E task", taskType: "generic", instruction: "execute", context: {}, payload: {}, execution: { capabilities: ["generic"], runtime: "auto", resources: {} }, limits: { timeoutSeconds: 60, maxAttempts: 1 }, priority: "normal", inputArtifactIds: [] });
     assert.equal(scheduler.tick(), 1);
     const offer = await waitFor(messages, "task.offer");
@@ -109,8 +111,10 @@ test("result manifest rejects missing and corrupt output artifacts before task s
     await new Promise<void>((resolve, reject) => { socket.once("open", () => resolve()); socket.once("error", reject); });
     socket.send(JSON.stringify({ type: "hello", protocol_version: 2, worker_id: enrollment.workerId }));
     await waitFor(messages, "hello.ack");
-    socket.send(JSON.stringify({ type: "capabilities.update", capabilities: [{ capability: "generic", status: "READY" }] }));
+    socket.send(JSON.stringify({ type: "capabilities.update", capabilities: [{ capability: "generic", status: "READY", evidence_state: "VERIFIED" }] }));
     for (let index = 0; index < 100; index += 1) { if (db.one("SELECT id FROM worker_capabilities WHERE worker_id = ?", enrollment.workerId)) break; await new Promise((resolve) => setTimeout(resolve, 10)); }
+    const capability = db.one<{ id: number }>("SELECT id FROM worker_capabilities WHERE worker_id = ?", enrollment.workerId)!;
+    workers.grantCapability(String(enrollment.workerId), capability.id);
     const task = tasks.create({ source: "hermes", title: "Artifact integrity", taskType: "generic", instruction: "produce an artifact", context: {}, payload: {}, execution: { capabilities: ["generic"], runtime: "auto", resources: {} }, limits: { timeoutSeconds: 60, maxAttempts: 1 }, priority: "normal", inputArtifactIds: [] });
     assert.equal(scheduler.tick(), 1);
     const offer = await waitFor(messages, "task.offer");

@@ -11,6 +11,8 @@ NAS 上的 execution control plane：Hermes 負責思考與規劃，ContextHub �
 - [虛擬辦公室 HLD（設計提案）](docs/virtual-office-hld.md)
 - [虛擬辦公室 Detailed Design（待實作規格）](docs/virtual-office-detailed-design.md)
 - [Detailed Design](docs/personal-ai-control-plane-detailed-design.md)
+- [Worker 一鍵安裝 HLD](docs/worker-one-click-hld.md)
+- [Worker 一鍵安裝 Detailed Design](docs/worker-one-click-detailed-design.md)
 - [使用說明](docs/personal-ai-control-plane-user-guide.md)
 - [Implementation Status](docs/implementation-status.md)
 
@@ -31,33 +33,44 @@ npm start
 
 ## Worker
 
-macOS 可直接執行一鍵安裝腳本；它會自動準備 Worker source、Node.js 22.19+、依賴與登入後常駐的 LaunchAgent：
+使用 PA 擁有者帳號開啟「執行裝置 → 新增執行裝置」，選擇 macOS 或 Windows，下載並在要加入的裝置開啟安裝檔。下載時先完成配對授權。Linux 與手動命令仍透過 Pending enrollment 核准。
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/main/packaging/macos/install-worker.sh | bash
-```
+安裝器準備 Node.js、使用者背景服務與開機回報。開機回報在作業系統和 PA 網路可用後啟動，首次安裝需要作業系統管理員核准。使用者登入後，Worker 會探測本機已安裝的 OpenCode、Codex、Claude Code、Ollama、LM Studio 和 oMLX。重裝保留原有裝置身分及工作區，工具能力變動仍依原有授權規則處理。
 
-安裝完成後，到 Control Web → Workers 按 Approve。腳本會使用使用者層級的 Keychain 保存 credential，不需要先手動 clone repo、安裝 Node.js 或建立 `pai-worker`。若已在 repo 目錄內執行腳本，則會直接使用目前 checkout；可用第一個參數覆寫 Control Plane origin。
-
-Windows 可用 PowerShell 一鍵安裝；它會自動下載 Worker source、Node.js 22.19+、依賴，建立 `pai-worker.cmd`，並註冊目前登入使用者的 Scheduled Task。關閉 PowerShell 或重新登入後 Worker 仍會自動啟動：
-
-```powershell
-irm https://raw.githubusercontent.com/cuweiwei/PersonalAiControlPlane/main/packaging/windows/install-worker.ps1 | iex
-```
-
-安裝完成後，只有尚未核准的全新 identity 才需要到 Control Web → Workers 按 Approve；已核准的 Worker 不會重新產生 pending enrollment。Windows credential 使用目前登入使用者的 DPAPI；腳本會沿用 `%LOCALAPPDATA%\.personal-ai-worker`，錯誤與啟動紀錄寫入 `%LOCALAPPDATA%\.personal-ai-worker\logs\worker.log`。
+正式環境設定 `PAI_ADMIN_LOGIN` 為管理者的 Tailscale 登入帳號，`PAI_ADMIN_TRUSTED_PEER` 為 Control Plane 實際收到的 Serve TCP peer 位址，`PAI_CONTROL_PLANE_ENTRY_URL` 為 Serve 的公開入口。以正式入口確認管理頁可顯示核准操作後，再進行新增裝置驗收。
 
 手動啟動與診斷仍可使用：
 
 ```bash
 npm run worker:cli -- enroll --origin http://127.0.0.1:8080
-# 在 Control Web → Workers → Pending Registration 按 Approve
-npm run worker:cli -- enroll --origin http://127.0.0.1:8080
+# 啟動後在 Control Web 的新增執行裝置頁核准
 npm run worker:cli -- start --origin http://127.0.0.1:8080
 npm run worker:cli -- status
 ```
 
-Worker 以 outbound WebSocket 連線，預設在 macOS 使用 Keychain、Windows 使用目前登入使用者的 DPAPI 保護 credential；`PAI_WORKER_CREDENTIAL_BACKEND=file` 僅供本機測試。Workers 管理頁會聚合連線、heartbeat、派工/Drain、活動、credential、capability、provider evidence 與診斷，並支援搜尋、篩選、Rename、Grant/Revoke、Resume 與永久 Remove。Worker 被 Control Plane 移除後會進入 terminal removed 狀態，必須明確執行 `reset` 才會清除本機身分、registration 與 runtime DB，再重新 owner approval。oMLX、LM Studio 與 Ollama 會由 Worker 預設自動探測本機標準 API；只有端點可回應的 runtime 會上報模型，未安裝或未啟動的 runtime 不會產生模型，也不會被派工。可分別用 `PAI_OMLX_ENABLED=false`、`PAI_LMSTUDIO_ENABLED=false` 或 `PAI_OLLAMA_ENABLED=false` 關閉；LM Studio 預設為 `http://127.0.0.1:1234/v1`，Ollama 預設為 `http://127.0.0.1:11434`。Codex、Python 和 command executor 仍以明確設定控制，command 預設關閉。
+Worker 以 outbound WebSocket 連線。macOS 用 Keychain，Windows 用互動使用者的 DPAPI 保存派工憑證。管理頁分開顯示開機回報、登入後連線和派工資格。工具需使用本機帳號、模型及授權，既有 `PAI_*_ENABLED=false` 可以停用個別執行器。被移除的裝置必須明確執行 `reset` 才能重新配對。平台操作和各工具前置條件見[使用說明](docs/personal-ai-control-plane-user-guide.md#安裝-worker)。
+
+## GoosePC 的 OpenCode agents
+
+使用執行 Windows Worker 的同一帳號安裝並登入 OpenCode 2。Worker 會自動偵測原生 CLI。若既有安裝明確停用 OpenCode，可用 `PAI_OPENCODE_ENABLED=true` 重新啟用。自訂安裝路徑可用 `PAI_OPENCODE_EXECUTABLE` 指向原生執行檔。待 GoosePC 回報可用後，在裝置詳細頁授權程式碼派工。
+
+Hermes 從 `find_capabilities` 取得 Worker ID 及該工作區的 `opencode_agents`。派工使用 `task_type: "opencode"`、`requirements.required_worker`、`requirements.workspace_ref: "goosepc-main"` 與 `input.agent`。主 agent 使用 `input.agent_mode: "primary"`，子 agent 使用 `"subagent"`。任務詳情會顯示 OpenCode 本機工作階段證實的執行者。
+
+若要允許名稱為 `reviewer` 的子 agent，在 GoosePC 的 OpenCode v2 工作區設定加入專用主 agent。主 agent 的最後兩條規則會封鎖工具並只開放指定委派，子 agent 自己的配置決定其可用工具。
+
+```json
+{
+  "agents": {
+    "pai-hermes-delegate-reviewer": {
+      "mode": "primary",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "reviewer", "effect": "allow" }
+      ]
+    }
+  }
+}
+```
 
 ## Architecture boundary
 

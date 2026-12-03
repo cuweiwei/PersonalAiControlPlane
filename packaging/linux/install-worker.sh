@@ -25,28 +25,55 @@ as_root() {
 if [[ $# -gt 4 ]]; then usage; exit 2; fi
 [[ "$(uname -s)" == "Linux" ]] || die "this installer only supports Linux"
 
-origin=${1:-https://gnest.taila77e5f.ts.net}
-data_directory=${2:-"$HOME/.local/share/personal-ai-worker"}
+worker_unit=personal-ai-worker.service
+worker_unit_path="$HOME/.config/systemd/user/$worker_unit"
+existing_unit_value() {
+  local name=$1
+  [[ -f "$worker_unit_path" ]] || return 0
+  sed -nE "s/^Environment=\"${name}=([^\"]*)\"$/\\1/p" "$worker_unit_path" | tail -n 1
+}
+existing_exec_value() {
+  local name=$1
+  [[ -f "$worker_unit_path" ]] || return 0
+  sed -nE "s/.*--${name} \"([^\"]*)\".*/\\1/p" "$worker_unit_path" | tail -n 1
+}
+default_origin=https://gnest.taila77e5f.ts.net
+default_data_directory="$HOME/.local/share/personal-ai-worker"
+existing_origin=$(existing_exec_value origin)
+existing_data_directory=$(existing_exec_value data-dir)
+origin=${1:-${PAI_CONTROL_PLANE_ORIGIN:-${existing_origin:-$default_origin}}}
+data_directory=${2:-${existing_data_directory:-$default_data_directory}}
+if [[ -n "$existing_origin" && "${origin%/}" != "${existing_origin%/}" && "$data_directory" == "$existing_data_directory" ]]; then
+  die "an existing Worker uses a different Control Plane origin; supply a separate data directory"
+fi
 worker_executable=${3:-"$data_directory/bin/pai-worker"}
 log_directory=${4:-"$HOME/.local/state/personal-ai-worker"}
 repository=${PAI_WORKER_REPOSITORY:-https://github.com/cuweiwei/PersonalAiControlPlane}
 source_ref=${PAI_WORKER_REF:-main}
 node_version=${PAI_NODE_VERSION:-22.19.0}
-omlx_enabled=${PAI_OMLX_ENABLED:-true}
-omlx_api_key_file=${PAI_OMLX_API_KEY_FILE:-"$HOME/.omlx/settings.json"}
-lmstudio_enabled=${PAI_LMSTUDIO_ENABLED:-true}
-ollama_enabled=${PAI_OLLAMA_ENABLED:-true}
-opencode_enabled=${PAI_OPENCODE_ENABLED:-true}
-opencode_executable=${PAI_OPENCODE_EXECUTABLE:-}
+omlx_enabled=${PAI_OMLX_ENABLED:-$(existing_unit_value PAI_OMLX_ENABLED)}
+omlx_enabled=${omlx_enabled:-true}
+omlx_api_key_file=${PAI_OMLX_API_KEY_FILE:-$(existing_unit_value PAI_OMLX_API_KEY_FILE)}
+omlx_api_key_file=${omlx_api_key_file:-"$HOME/.omlx/settings.json"}
+lmstudio_enabled=${PAI_LMSTUDIO_ENABLED:-$(existing_unit_value PAI_LMSTUDIO_ENABLED)}
+lmstudio_enabled=${lmstudio_enabled:-true}
+ollama_enabled=${PAI_OLLAMA_ENABLED:-$(existing_unit_value PAI_OLLAMA_ENABLED)}
+ollama_enabled=${ollama_enabled:-true}
+opencode_enabled=${PAI_OPENCODE_ENABLED:-$(existing_unit_value PAI_OPENCODE_ENABLED)}
+opencode_enabled=${opencode_enabled:-false}
+opencode_executable=${PAI_OPENCODE_EXECUTABLE:-$(existing_unit_value PAI_OPENCODE_EXECUTABLE)}
 if [[ -z "$opencode_executable" ]]; then opencode_executable=$(command -v opencode 2>/dev/null || true); fi
 if [[ -z "$opencode_executable" ]]; then opencode_executable=opencode; fi
-cua_enabled=${PAI_CUA_ENABLED:-true}
-cua_driver_executable=${PAI_CUA_DRIVER_EXECUTABLE:-"$HOME/.local/bin/cua-driver"}
-cua_driver_socket=${PAI_CUA_DRIVER_SOCKET:-"${XDG_RUNTIME_DIR:-$HOME/.cache}/cua-driver.sock"}
-cua_driver_mode=${PAI_CUA_DRIVER_MODE:-mcp}
-cua_driver_version=${PAI_CUA_DRIVER_VERSION:-}
+cua_enabled=${PAI_CUA_ENABLED:-$(existing_unit_value PAI_CUA_ENABLED)}
+cua_enabled=${cua_enabled:-false}
+cua_driver_executable=${PAI_CUA_DRIVER_EXECUTABLE:-$(existing_unit_value PAI_CUA_DRIVER_EXECUTABLE)}
+cua_driver_executable=${cua_driver_executable:-"$HOME/.local/bin/cua-driver"}
+cua_driver_socket=${PAI_CUA_DRIVER_SOCKET:-$(existing_unit_value PAI_CUA_DRIVER_SOCKET)}
+cua_driver_socket=${cua_driver_socket:-"${XDG_RUNTIME_DIR:-$HOME/.cache}/cua-driver.sock"}
+cua_driver_mode=${PAI_CUA_DRIVER_MODE:-$(existing_unit_value PAI_CUA_DRIVER_MODE)}
+cua_driver_mode=${cua_driver_mode:-mcp}
+cua_driver_version=${PAI_CUA_DRIVER_VERSION:-$(existing_unit_value PAI_CUA_DRIVER_VERSION)}
 refresh_source=${PAI_WORKER_REFRESH_SOURCE:-true}
-worker_unit=personal-ai-worker.service
 driver_unit=cua-driver.service
 
 for value in "$origin" "$data_directory" "$worker_executable" "$log_directory" "$repository" "$source_ref" "$node_version" "$omlx_enabled" "$omlx_api_key_file" "$lmstudio_enabled" "$ollama_enabled" "$opencode_enabled" "$opencode_executable" "$cua_enabled" "$cua_driver_executable" "$cua_driver_socket" "$cua_driver_mode" "$cua_driver_version" "$refresh_source"; do
@@ -261,7 +288,6 @@ exec $node_shell --experimental-strip-types $cli_shell "\$@"
 EOF
 chmod 700 "$worker_executable"
 
-worker_unit_path="$HOME/.config/systemd/user/$worker_unit"
 cat > "$worker_unit_path" <<EOF
 [Unit]
 Description=Personal AI Worker

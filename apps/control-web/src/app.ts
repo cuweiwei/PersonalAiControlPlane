@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 
 import { AttentionPage } from "./attention/attention-page.ts";
 import { OfficePage } from "./office/office-page.ts";
+import { WorkerDetail, WorkerOnboarding, Workers } from "./workers/worker-pages.ts";
 
 type Item = Record<string, any>;
 const h = React.createElement;
@@ -282,41 +283,6 @@ function Tasks({ refreshVersion }: { refreshVersion: number }) {
   );
 }
 
-function Workers({ refreshVersion }: { refreshVersion: number }) {
-  const [data, setData] = useState<Item | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState("all");
-  useEffect(() => { Promise.all([request("/api/v2/workers"), request("/api/v2/workers/registrations")]).then(([workers, registrations]) => setData({ workers: workers.items ?? [], registrations: registrations.items ?? [] })).catch(setError); }, [refreshVersion]);
-  if (!data) return error ? h(ErrorPanel, { error }) : h(Loading);
-  const reload = async () => setData({ workers: (await request("/api/v2/workers")).items ?? [], registrations: (await request("/api/v2/workers/registrations")).items ?? [] });
-  const run = async (path: string, method = "POST", body?: unknown) => { try { await request(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }); await reload(); } catch (reason) { setError(reason); } };
-  const workers = data.workers.filter((item: Item) => {
-    const needle = search.trim().toLowerCase();
-    const matches = !needle || [item.name, item.hostname, item.id, item.platform].some((value) => String(value ?? "").toLowerCase().includes(needle));
-    const state = item.connection?.state;
-    return matches && (filter === "all" || (filter === "online" && state === "ONLINE") || (filter === "attention" && ["STALE", "NO_HEARTBEAT"].includes(state)) || (filter === "drained" && ["DRAINING", "DRAINED"].includes(item.dispatch?.state)));
-  });
-  const allWorkers = data.workers as Item[];
-  const pending = data.registrations.filter((item: Item) => item.status === "PENDING");
-  const unresolved = data.registrations.filter((item: Item) => item.status !== "PENDING" && !item.workerId);
-  return h(React.Fragment, null,
-    h(PageHeader, { eyebrow: "WORKER DIRECTORY", title: "執行裝置", description: `${allWorkers.length} 台已註冊 · ${allWorkers.filter((item) => item.connection?.state === "ONLINE").length} 台線上`, action: h("a", { className: "button-link", href: "/workers/new" }, "＋ 新增執行裝置") }),
-    h("div", { className: "metric-grid" }, h(Card, { title: "Online", value: allWorkers.filter((item) => item.connection?.state === "ONLINE").length }), h(Card, { title: "Needs attention", value: allWorkers.filter((item) => ["STALE", "NO_HEARTBEAT"].includes(item.connection?.state)).length }), h(Card, { title: "Drained", value: allWorkers.filter((item) => ["DRAINING", "DRAINED"].includes(item.dispatch?.state)).length }), h(Card, { title: "Pending enrollment", value: pending.length })),
-    h("div", { className: "worker-toolbar" }, h("input", { value: search, onChange: (event: React.ChangeEvent<HTMLInputElement>) => setSearch(event.target.value), placeholder: "搜尋名稱、主機或 Worker ID", "aria-label": "搜尋 Worker" }), h("select", { value: filter, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => setFilter(event.target.value), "aria-label": "Worker 篩選" }, h("option", { value: "all" }, "全部"), h("option", { value: "online" }, "Online"), h("option", { value: "attention" }, "Needs attention"), h("option", { value: "drained" }, "Drained"))),
-    pending.length ? h("section", { className: "card pending" }, h("h2", null, "待核准 Enrollment"), pending.map((item: Item) => h("article", { className: "registration", key: item.id }, h("strong", null, item.name), h(Status, { value: item.phase ?? item.status }), h("p", null, `${item.platform} · ${item.hostname ?? ""} · expires ${time(item.expiresAt)}`), h("div", { className: "actions" }, h("button", { type: "button", onClick: () => void run(`/api/v2/workers/registrations/${item.id}/approve`) }, "Approve"), h("button", { className: "danger", type: "button", onClick: () => window.confirm("刪除此 enrollment request？") && void run(`/api/v2/workers/registrations/${item.id}`, "DELETE") }, "Delete"))))) : null,
-    unresolved.length ? h("section", { className: "card pending" }, h("h2", null, "未完成 / 已過期 Enrollment"), unresolved.map((item: Item) => h("article", { className: "registration", key: item.id }, h("strong", null, item.name), h(Status, { value: item.phase ?? item.status }), h("p", null, `${item.platform} · ${item.hostname ?? ""} · ${item.workerId ? `worker ${item.workerId}` : "尚未建立 Worker"}`), item.removable ? h("button", { className: "danger", type: "button", onClick: () => window.confirm("永久清除此 enrollment request？") && void run(`/api/v2/workers/registrations/${item.id}`, "DELETE") }, "Delete") : null))) : null,
-    h("div", { className: "card-grid" }, workers.map((item: Item) => h("article", { className: "card", key: item.id },
-      h("div", { className: "card-title-row" }, h("h2", null, h("a", { href: `/workers/${item.id}` }, item.name)), h(Status, { value: item.connection?.state ?? item.status })),
-      h("p", null, `${item.platform} · ${item.hostname ?? "—"} · ${item.connection?.reason ?? (item.heartbeatAgeSeconds === null ? "尚無 heartbeat" : `heartbeat ${item.heartbeatAgeSeconds}s ago`)}`),
-      h("p", null, `派工 ${item.dispatch?.state ?? item.drainState}${item.dispatch?.reason ? ` · ${item.dispatch.reason}` : ""}`),
-      h("p", null, `活動 ${item.activity?.activeAttempts ?? item.runningTasks ?? 0}/${item.activity?.maxConcurrency ?? item.maxConcurrency ?? 1} · capability ${(item.capabilities ?? []).map((capability: Item) => capability.capability).join(", ") || "—"}`),
-      h("p", null, `Models: ${(item.models ?? []).map((model: Item) => model.model).join(", ") || "—"}`),
-      h("div", { className: "actions" }, item.enabled ? h("button", { type: "button", onClick: () => void run(`/api/v2/workers/${item.id}/disable`) }, "Disable") : h("button", { type: "button", onClick: () => void run(`/api/v2/workers/${item.id}/enable`) }, "Enable"), item.drain ? h("button", { type: "button", onClick: () => void run(`/api/v2/workers/${item.id}/resume`) }, "Resume") : h("button", { type: "button", onClick: () => void run(`/api/v2/workers/${item.id}/drain`) }, "Drain"), h("button", { type: "button", disabled: !item.availableActions?.wake, title: item.availableActions?.wakeReason ?? undefined }, "Wake"), h("button", { type: "button", onClick: () => { const name = window.prompt("Worker 顯示名稱", item.name); if (name) void run(`/api/v2/workers/${item.id}`, "PATCH", { name }); } }, "Rename"), h("button", { className: "danger", type: "button", disabled: item.availableActions?.remove === false, title: item.availableActions?.remove === false ? "仍有活動中的工作" : undefined, onClick: () => window.confirm("永久移除 Worker 並撤銷 credential？") && void run(`/api/v2/workers/${item.id}`, "DELETE") }, "Remove")),
-    )))
-  );
-}
-
 function Computers({ refreshVersion }: { refreshVersion: number }) {
   const [data, setData] = useState<Item | null>(null); const [sessions, setSessions] = useState<Item[]>([]); const [error, setError] = useState<unknown>(null); const [selected, setSelected] = useState(""); const [session, setSession] = useState<Item | null>(null); const [busy, setBusy] = useState(false);
   const requestedSessionId = typeof window === "undefined" ? "" : new URLSearchParams(window.location.search).get("session_id") ?? "";
@@ -345,41 +311,6 @@ function Computers({ refreshVersion }: { refreshVersion: number }) {
     ),
     session ? h("section", { className: "card" }, h("h2", null, `Session ${session.id}`), h(Status, { value: session.state }), h(Details, { item: { workerId: session.workerId, desktopId: session.desktopId, desktopEpoch: session.desktopEpoch, scope: session.scope, model: session.model, authorizationMode: session.authorizationMode, persistent: session.persistent, expiresAt: time(session.expiresAt), nextSequence: session.nextSequence, revision: session.revision, lock: session.lock } }), ["ACTIVE", "PAUSED"].includes(session.state) ? h("div", { className: "actions" }, h("button", { type: "button", disabled: busy, onClick: () => void act(`/api/v2/computer-sessions/${session.id}/control`, { action: session.state === "PAUSED" ? "resume" : "pause", expected_revision: session.revision }) }, session.state === "PAUSED" ? "Resume" : "Pause"), h("button", { type: "button", disabled: busy, onClick: () => void act(`/api/v2/computer-sessions/${session.id}/control`, { action: "close", expected_revision: session.revision }) }, "Close"), h("button", { className: "danger", type: "button", disabled: busy, onClick: () => void deleteSession(session) }, "刪除 session")) : null) : null,
   );
-}
-
-function WorkerDetail({ id, refreshVersion }: { id: string; refreshVersion: number }) {
-  const [item, setItem] = useState<Item | null>(null); const [error, setError] = useState<unknown>(null); const [busy, setBusy] = useState(false);
-  useEffect(() => { request(`/api/v2/workers/${encodeURIComponent(id)}`).then(setItem).catch(setError); }, [id, refreshVersion]);
-  if (error) return h(ErrorPanel, { error }); if (!item) return h(Loading);
-  const run = async (path: string) => { setBusy(true); try { await request(path, { method: "POST" }); setItem(await request(`/api/v2/workers/${encodeURIComponent(id)}`)); } catch (reason) { setError(reason); } finally { setBusy(false); } };
-  const savePreferences = async (mode: string) => { setBusy(true); try { const version = Number(item.preferences?.version ?? 0); await request(`/api/v2/workers/${encodeURIComponent(id)}/preferences`, { method: "PATCH", headers: { "if-match": `worker-preferences-${version}`, "idempotency-key": `ui-preferences-${id}-${Date.now()}` }, body: JSON.stringify({ mode }) }); setItem(await request(`/api/v2/workers/${encodeURIComponent(id)}`)); } catch (reason) { setError(reason); } finally { setBusy(false); } };
-  const capabilityRows = (item.capabilities ?? []).map((capability: Item) => h("tr", { key: capability.id },
-    h("td", null, capability.capability),
-    h("td", null, capability.runtime ?? "—"),
-    h("td", null, capability.grantStatus),
-    h("td", null, h(Status, { value: capability.status })),
-    h("td", null, h("code", null, capability.descriptorHash ?? "—")),
-    h("td", null, ["DISCOVERED", "REQUIRES_REVIEW"].includes(String(capability.grantStatus)) ? h("button", { type: "button", disabled: busy, onClick: () => void run(`/api/v2/workers/${id}/capabilities/${capability.id}/grant`) }, "Grant") : capability.grantStatus === "GRANTED" ? h("button", { type: "button", disabled: busy, onClick: () => void run(`/api/v2/workers/${id}/capabilities/${capability.id}/revoke`) }, "Revoke") : h("span", null, "—"))));
-  const capabilityTable = (item.capabilities ?? []).length === 0 ? h("p", null, "尚未回報 capability") : h("div", { className: "table-wrap" }, h("table", null,
-    h("thead", null, h("tr", null, ["Capability", "Runtime", "Grant", "Health", "Descriptor", "Action"].map((header) => h("th", { key: header }, header)))),
-    h("tbody", null, capabilityRows)));
-  return h(React.Fragment, null,
-    h(PageHeader, { eyebrow: "WORKER DETAIL", title: item.name, description: `${item.platform} · ${item.hostname ?? "—"} · ${item.id}`, action: h(Status, { value: item.connection?.state ?? item.status }) }),
-    h("div", { className: "detail-grid" }, h("section", { className: "card" }, h("h2", null, "Connection"), h(Details, { item: item.connection })), h("section", { className: "card" }, h("h2", null, "Dispatch / Activity"), h(Details, { item: { ...item.dispatch, ...item.activity } })), h("section", { className: "card" }, h("h2", null, "Credential / Diagnostics"), h(Details, { item: { ...item.credential, ...item.diagnostics } }))),
-    h("section", { className: "card" }, h("h2", null, "Capabilities"), capabilityTable),
-    h("section", { className: "card" }, h("h2", null, "接案設定"), h(Details, { item: item.preferences }), h("div", { className: "actions" }, h("button", { type: "button", disabled: busy, onClick: () => void savePreferences("NORMAL") }, "正常接案"), h("button", { type: "button", disabled: busy, onClick: () => void savePreferences("IDLE_ONLY") }, "僅閒置時接案")), h("p", null, "暫停接案不會中止已接受的工作。")),
-    h("section", { className: "card" }, h("h2", null, "專案與模型"), h(Details, { item: { workspaces: item.workspaces, models: item.models } })),
-    h("section", { className: "card" }, h("h2", null, "Providers"), h(Details, { item: { providers: item.providers } })),
-    h("div", { className: "actions" }, item.drain ? h("button", { type: "button", disabled: busy, onClick: () => void run(`/api/v2/workers/${id}/resume`) }, "Resume") : h("button", { type: "button", disabled: busy, onClick: () => void run(`/api/v2/workers/${id}/drain`) }, "Drain")),
-    h("p", null, h("a", { href: "/workers" }, "← 回到 Workers")));
-}
-
-function WorkerOnboarding() {
-  const [platformChoice, setPlatformChoice] = useState("darwin"); const [capabilities, setCapabilities] = useState<string[]>(["llm.inference"]); const [item, setItem] = useState<Item | null>(null); const [error, setError] = useState<unknown>(null);
-  const create = async (event: React.FormEvent) => { event.preventDefault(); try { const result = await request("/api/v2/worker-onboarding", { method: "POST", body: JSON.stringify({ platform: platformChoice, selected_capabilities: capabilities }) }); setItem(result); } catch (reason) { setError(reason); } };
-  if (error) return h(React.Fragment, null, h(ErrorPanel, { error }), h("button", { type: "button", onClick: () => setError(null) }, "重新開始"));
-  if (item) return h(React.Fragment, null, h(PageHeader, { eyebrow: "WORKER ONBOARDING", title: "安裝導引", description: `導引 ID：${item.id}` }), h("section", { className: "card" }, h("h2", null, `目前步驟：${item.inferredStep}`), h("p", null, "請在本機完成安裝；完成依據以 Worker 回報為準。"), h("a", { className: "button-link", href: `/api/v2/worker-installer?platform=${platformChoice}&onboarding_id=${item.id}`, target: "_blank", rel: "noreferrer" }, "取得安裝資訊"), h("p", null, h("a", { href: `/api/v2/worker-onboarding/${item.id}` }, "重新整理導引狀態（API）"))), h("p", null, h("a", { href: "/workers" }, "← 回到執行裝置")));
-  return h(React.Fragment, null, h(PageHeader, { eyebrow: "WORKER ONBOARDING", title: "Worker 安裝導引", description: "只選擇這台裝置需要的能力；未選擇的 executor 不會被要求設定。" }), h("form", { className: "editor", onSubmit: create }, h("label", null, "平台", h("select", { value: platformChoice, onChange: (event: React.ChangeEvent<HTMLSelectElement>) => setPlatformChoice(event.target.value) }, h("option", { value: "darwin" }, "macOS"), h("option", { value: "win32" }, "Windows"), h("option", { value: "linux" }, "Linux"))), h("label", null, "能力", h("span", null, h("input", { type: "checkbox", checked: capabilities.includes("llm.inference"), onChange: (event: React.ChangeEvent<HTMLInputElement>) => setCapabilities(event.target.checked ? ["llm.inference"] : []) }), " 本機模型推論"), h("span", null, h("input", { type: "checkbox", checked: capabilities.includes("codex"), onChange: (event: React.ChangeEvent<HTMLInputElement>) => setCapabilities((current) => event.target.checked ? [...new Set([...current, "codex"])] : current.filter((value) => value !== "codex")) }), " Codex 專案工作"), h("span", null, h("input", { type: "checkbox", checked: capabilities.includes("opencode"), onChange: (event: React.ChangeEvent<HTMLInputElement>) => setCapabilities((current) => event.target.checked ? [...new Set([...current, "opencode"])] : current.filter((value) => value !== "opencode")) }), " OpenCode 專案工作"), h("span", null, h("input", { type: "checkbox", checked: capabilities.includes("computer.use"), onChange: (event: React.ChangeEvent<HTMLInputElement>) => setCapabilities((current) => event.target.checked ? [...new Set([...current, "computer.use"])] : current.filter((value) => value !== "computer.use")) }), " Computer Use")), h("button", { type: "submit" }, "建立安裝導引")));
 }
 
 function Models({ refreshVersion }: { refreshVersion: number }) {
@@ -526,7 +457,7 @@ export function App({ initialPath = currentPath() }: { initialPath?: string }) {
     if (parts[0] === "attention") return h(AttentionPage, { attentionId: parts[1], refreshVersion, key: parts[1] ?? "attention-list" });
     if (["skills", "goals", "routines", "browser-sessions"].includes(parts[0] ?? "")) return h(AgentWorkPage, { kind: (parts[0] ?? "skills") as "skills" | "goals" | "routines" | "browser-sessions", refreshVersion });
     if (parts[0] === "computers") return h(Computers, { refreshVersion });
-    if (parts[0] === "workers" && parts[1] === "new") return h(WorkerOnboarding);
+    if (parts[0] === "workers" && parts[1] === "new") return h(WorkerOnboarding, { refreshVersion });
     if (parts[0] === "workers" && parts[1]) return h(WorkerDetail, { id: parts[1], refreshVersion });
     if (parts[0] === "workers") return h(Workers, { refreshVersion });
     if (parts[0] === "models") return h(Models, { refreshVersion });

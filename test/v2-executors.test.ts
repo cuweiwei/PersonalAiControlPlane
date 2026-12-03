@@ -13,6 +13,8 @@ test("LM Studio and Ollama executors probe their local APIs when enabled by defa
     response.setHeader("content-type", "application/json");
     if (request.url === "/v1/models") { response.end(JSON.stringify({ data: [{ id: "lm-studio-model" }] })); return; }
     if (request.url === "/api/tags") { response.end(JSON.stringify({ models: [{ name: "ollama-model", size: 1234 }] })); return; }
+    if (request.url === "/redirect/models") { response.writeHead(302, { location: "/v1/models" }).end(); return; }
+    if (request.url === "/redirect/api/tags") { response.writeHead(302, { location: "/api/tags" }).end(); return; }
     response.statusCode = 404; response.end("{}");
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -20,8 +22,20 @@ test("LM Studio and Ollama executors probe their local APIs when enabled by defa
   try {
     const lmstudio = new OpenAICompatibleExecutor({ runtime: "lmstudio", baseUrl: `http://127.0.0.1:${port}/v1` });
     const ollama = new OllamaExecutor(`http://127.0.0.1:${port}`);
-    assert.equal((await lmstudio.discover()).models[0].id, "lm-studio-model");
-    assert.equal((await ollama.discover()).models[0].id, "ollama-model");
+    const studioInventory = await lmstudio.discover();
+    const ollamaInventory = await ollama.discover();
+    assert.equal(studioInventory.models[0].id, "lm-studio-model");
+    assert.equal(ollamaInventory.models[0].id, "ollama-model");
+    assert.deepEqual(studioInventory.capabilities[0].properties, { localEndpoint: true });
+    assert.deepEqual(ollamaInventory.capabilities[0].properties, { localEndpoint: true });
+    const remote = new OpenAICompatibleExecutor({
+      runtime: "lmstudio", baseUrl: "https://models.example.invalid/v1", statusUrl: `http://127.0.0.1:${port}/v1/models`,
+    });
+    assert.deepEqual((await remote.discover()).capabilities[0].properties, { localEndpoint: false });
+    const redirectedStudio = new OpenAICompatibleExecutor({ runtime: "lmstudio", baseUrl: `http://127.0.0.1:${port}/redirect` });
+    const redirectedOllama = new OllamaExecutor(`http://127.0.0.1:${port}/redirect`);
+    assert.equal((await redirectedStudio.discover()).capabilities[0].status, "UNAVAILABLE");
+    assert.equal((await redirectedOllama.discover()).capabilities[0].status, "UNAVAILABLE");
     assert.equal(lmstudio.canExecute({ task_id: "task", attempt_id: "attempt", task_type: "llm.inference", instruction: "hello", execution: { runtime: "lmstudio" } }), true);
     assert.equal(ollama.canExecute({ task_id: "task", attempt_id: "attempt", task_type: "llm.inference", instruction: "hello", execution: { runtime: "ollama" } }), true);
   } finally {

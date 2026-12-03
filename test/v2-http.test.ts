@@ -102,7 +102,9 @@ test("unified v2 HTTP API covers enrollment, tasks, artifacts, settings, and hea
     const busy = await jsonRequest(`/api/v2/workers/${workerId}`, { method: "DELETE" });
     assert.equal(busy.response.status, 409);
     const attempt = assignment!.attemptId;
-    assert.equal(tasks.fail(taskId, attempt, workerId, "WORKER_DISCONNECTED", "test cleanup", Date.now(), false), "FAILED");
+    assert.equal(tasks.fail(taskId, attempt, workerId, "TEST_FAILURE", "test cleanup", Date.now(), false), "FAILED");
+    const afterFailureDashboard = await jsonRequest("/api/v2/dashboard");
+    assert.equal(afterFailureDashboard.body.latestResults.items.some((item: Record<string, any>) => item.id === taskId && item.status === "FAILED"), true, "legacy latestResults continues to include terminal failures");
     const removed = await jsonRequest(`/api/v2/workers/${workerId}`, { method: "DELETE" });
     assert.equal(removed.response.status, 200);
     const repeated = await jsonRequest(`/api/v2/workers/${workerId}`, { method: "DELETE" });

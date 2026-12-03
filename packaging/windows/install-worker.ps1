@@ -16,6 +16,54 @@ function Fail([string]$Message) { throw "install-worker: $Message" }
 function Assert-SafeValue([string]$Name, [string]$Value) {
   if ($Value.Contains('"') -or $Value.Contains("`r") -or $Value.Contains("`n")) { Fail "$Name must not contain quotes or newlines" }
 }
+function Assert-NoReparsePath([string]$Path) {
+  $full = [IO.Path]::GetFullPath($Path)
+  $cursor = [IO.Path]::GetPathRoot($full)
+  foreach ($part in $full.Substring($cursor.Length).Split([char[]]@([IO.Path]::DirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries)) {
+    $cursor = Join-Path $cursor $part
+    if (Test-Path -LiteralPath $cursor) {
+      $entry = Get-Item -Force -LiteralPath $cursor
+      if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Fail "refusing a reparse point in an installer data path: $cursor" }
+    }
+  }
+}
+function Save-WorkerInstallInvite([string]$Text, [string]$SourcePath) {
+  Assert-NoReparsePath $DataDirectory
+  $destination = Join-Path $DataDirectory "install-invite"
+  $staged = Join-Path $DataDirectory (".install-invite-" + [Guid]::NewGuid().ToString("N"))
+  Assert-NoReparsePath $destination
+  Assert-NoReparsePath $staged
+  $icacls = Join-Path $env:WINDIR "System32\icacls.exe"
+  $currentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  try {
+    $inviteBytes = $null
+    if ($SourcePath) {
+      if (!(Test-Path -LiteralPath $SourcePath -PathType Leaf)) { Fail "installer invite file is missing" }
+      Assert-NoReparsePath $SourcePath
+      $sourceItem = Get-Item -Force -LiteralPath $SourcePath
+      if (($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Fail "installer invite file must not be a reparse point" }
+      $inviteBytes = [IO.File]::ReadAllBytes($SourcePath)
+    } else {
+      $inviteBytes = [Text.UTF8Encoding]::new($false).GetBytes($Text)
+    }
+    $stagedFile = [IO.File]::Open($staged, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    $stagedFile.Dispose()
+    & $icacls $staged "/inheritance:r" "/grant:r" "*${currentUserSid}:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Fail "could not restrict the staged installer invite" }
+    [IO.File]::WriteAllBytes($staged, $inviteBytes)
+    if (Test-Path -LiteralPath $destination) {
+      $destinationItem = Get-Item -Force -LiteralPath $destination
+      if ($destinationItem.PSIsContainer -or ($destinationItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Fail "install invite destination must be a regular file" }
+      [IO.File]::Replace($staged, $destination, $null)
+    } else {
+      [IO.File]::Move($staged, $destination)
+    }
+    & $icacls $destination "/inheritance:r" "/grant:r" "*${currentUserSid}:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue; Fail "could not restrict the install invite file" }
+  } finally {
+    if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue }
+  }
+}
 function Test-WorkerSource([string]$Root) {
   return (Test-Path -LiteralPath (Join-Path $Root "package.json") -PathType Leaf) -and
     (Test-Path -LiteralPath (Join-Path $Root "package-lock.json") -PathType Leaf) -and
@@ -44,6 +92,66 @@ function Download([string]$Url, [string]$Destination) {
 }
 function CmdLiteral([string]$Value) { return $Value.Replace("%", "%%") }
 function PowerShellLiteral([string]$Value) { return "'" + $Value.Replace("'", "''") + "'" }
+ # This fixed routine is captured while the installer is running. UAC receives
+ # only this encoded text and Base64 data, never a path to a user-writable PS1.
+$bootElevatedScriptTemplate = @'
+$ErrorActionPreference = 'Stop'
+try {
+  $inputData = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__BOOT_INPUT_BASE64__')) | ConvertFrom-Json
+  function Assert-NoReparsePath([string]$Path) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $cursor = [IO.Path]::GetPathRoot($full)
+    foreach ($part in $full.Substring($cursor.Length).Split([char[]]@([IO.Path]::DirectorySeparatorChar), [StringSplitOptions]::RemoveEmptyEntries)) {
+      $cursor = Join-Path $cursor $part
+      if (Test-Path -LiteralPath $cursor) {
+        $entry = Get-Item -Force -LiteralPath $cursor
+        if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw "Refusing a reparse point in a boot-service path: $cursor" }
+      }
+    }
+  }
+  foreach ($inputPath in @($inputData.nodePath, $inputData.helperPath, $inputData.configPath)) {
+    Assert-NoReparsePath $inputPath
+    if (!(Test-Path -LiteralPath $inputPath -PathType Leaf)) { throw "Boot-service input is missing: $inputPath" }
+  }
+  $programRoot = Join-Path $env:ProgramFiles 'Personal AI Worker'
+  Assert-NoReparsePath $env:ProgramFiles
+  Assert-NoReparsePath $programRoot
+  if (!(Test-Path -LiteralPath $programRoot -PathType Container)) { New-Item -ItemType Directory -Path $programRoot | Out-Null }
+  $icacls = Join-Path $env:WINDIR 'System32\icacls.exe'
+  & $icacls $programRoot '/inheritance:r' '/grant:r' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' '*S-1-3-4:(OI)(CI)RX' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Could not protect the boot-service Program Files directory' }
+  & $icacls $programRoot '/setowner' '*S-1-5-18' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Could not set the boot-service directory owner to LocalSystem' }
+
+  $programDirectory = Join-Path $programRoot 'Boot'
+  Assert-NoReparsePath $programDirectory
+  if (!(Test-Path -LiteralPath $programDirectory -PathType Container)) { New-Item -ItemType Directory -Path $programDirectory | Out-Null }
+  $installedNode = Join-Path $programDirectory 'node.exe'
+  $installedHelper = Join-Path $programDirectory 'worker-boot-presence.mjs'
+  $installedConfig = Join-Path $programDirectory 'boot-config.json'
+  foreach ($outputPath in @($installedNode, $installedHelper, $installedConfig)) { Assert-NoReparsePath $outputPath }
+  Copy-Item -LiteralPath $inputData.nodePath -Destination $installedNode -Force
+  Copy-Item -LiteralPath $inputData.helperPath -Destination $installedHelper -Force
+  Copy-Item -LiteralPath $inputData.configPath -Destination $installedConfig -Force
+  & $icacls $programRoot '/setowner' '*S-1-5-18' '/T' | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'Could not set boot-service file owners to LocalSystem' }
+  $argument = '"' + $installedHelper + '" "' + $installedConfig + '"'
+  $action = New-ScheduledTaskAction -Execute $installedNode -Argument $argument -WorkingDirectory $programDirectory
+  $trigger = New-ScheduledTaskTrigger -AtStartup
+  $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-19' -LogonType ServiceAccount -RunLevel Limited
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 5 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew
+  Register-ScheduledTask -TaskName 'Personal AI Worker Boot Presence' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  Start-ScheduledTask -TaskName 'Personal AI Worker Boot Presence'
+  Write-Output 'Pre-login heartbeat installed as LocalService. It cannot run tools or claim work.'
+} catch {
+  [Console]::Error.WriteLine($_.Exception.Message)
+  exit 1
+}
+'@
+function Is-Administrator() {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  return ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
 function Get-WorkerProcesses([string]$Directory, [string]$Executable, [string]$SourceRoot, [string]$LauncherDirectory) {
   $cliPath = (Join-Path $SourceRoot "apps\worker\src\cli.ts").ToLowerInvariant()
   $dataPath = $Directory.ToLowerInvariant()
@@ -99,6 +207,7 @@ try {
   if ($countText -notmatch '^\d+$') { Fail "Worker journal returned an invalid active-attempt count; no processes were stopped" }
   return [int]$countText
 }
+
 function Stop-ExistingWorkerSafely([string]$NodePath, [string]$Directory, [string]$Executable, [string]$SourceRoot, [string]$LauncherDirectory) {
   $processes = @(Get-WorkerProcesses $Directory $Executable $SourceRoot $LauncherDirectory)
   $journal = Join-Path $Directory "worker.db"
@@ -138,22 +247,54 @@ function Stop-ExistingWorkerSafely([string]$NodePath, [string]$Directory, [strin
   Fail "could not stop stale Worker process(es) $remainingIds; source files were not replaced"
 }
 
+$existingWorkerLauncher = $null
+$existingScheduledLauncher = $null
+$existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($existingTask -and $existingTask.Actions.Count -gt 0) {
+  $taskArguments = $existingTask.Actions[0].Arguments
+  if ($taskArguments -match '-File\s+"([^"]+\.ps1)"') { $existingScheduledLauncher = $Matches[1] }
+  if ($existingScheduledLauncher -and (Test-Path -LiteralPath $existingScheduledLauncher)) {
+    $scheduledSource = Get-Content -LiteralPath $existingScheduledLauncher -Raw
+    if ($scheduledSource -match "&\s+'([^']+\.cmd)'\s+start\s+--origin\s+'([^']+)'\s+--data-dir\s+'([^']+)'") {
+      $existingWorkerLauncher = $Matches[1]
+      $previousOrigin = $Matches[2]
+      $previousDataDirectory = $Matches[3]
+      if (!$PSBoundParameters.ContainsKey("Origin")) { $Origin = $previousOrigin }
+      if (!$PSBoundParameters.ContainsKey("WorkerExecutable")) { $WorkerExecutable = $existingWorkerLauncher }
+      if (!$PSBoundParameters.ContainsKey("DataDirectory")) { $DataDirectory = $previousDataDirectory }
+      if ($Origin.TrimEnd('/') -ne $previousOrigin.TrimEnd('/') -and $DataDirectory -eq $previousDataDirectory) {
+        Fail "an existing Worker uses a different Control Plane origin; supply a separate data directory"
+      }
+    }
+  }
+}
+
 if ([string]::IsNullOrWhiteSpace($Repository)) { $Repository = if ($env:PAI_WORKER_REPOSITORY) { $env:PAI_WORKER_REPOSITORY } else { "https://github.com/cuweiwei/PersonalAiControlPlane" } }
 if ([string]::IsNullOrWhiteSpace($SourceRef)) { $SourceRef = if ($env:PAI_WORKER_REF) { $env:PAI_WORKER_REF } else { "main" } }
 if ([string]::IsNullOrWhiteSpace($WorkerExecutable)) { $WorkerExecutable = Join-Path $DataDirectory "bin\pai-worker.cmd" }
 if ([string]::IsNullOrWhiteSpace($LogDirectory)) { $LogDirectory = Join-Path $DataDirectory "logs" }
 $refresh = if ([string]::IsNullOrWhiteSpace($RefreshSource)) { $env:PAI_WORKER_REFRESH_SOURCE -ne "false" } else { $RefreshSource -eq "true" }
-$omlxEnabled = if ($env:PAI_OMLX_ENABLED) { $env:PAI_OMLX_ENABLED } else { "true" }
-$omlxApiKeyFile = if ($env:PAI_OMLX_API_KEY_FILE) { $env:PAI_OMLX_API_KEY_FILE } else { Join-Path $env:USERPROFILE ".omlx\settings.json" }
-$lmstudioEnabled = if ($env:PAI_LMSTUDIO_ENABLED) { $env:PAI_LMSTUDIO_ENABLED } else { "true" }
-$ollamaEnabled = if ($env:PAI_OLLAMA_ENABLED) { $env:PAI_OLLAMA_ENABLED } else { "true" }
-$opencodeEnabled = if ($env:PAI_OPENCODE_ENABLED) { $env:PAI_OPENCODE_ENABLED } else { "true" }
-$opencodeExecutable = if ($env:PAI_OPENCODE_EXECUTABLE) { $env:PAI_OPENCODE_EXECUTABLE } else { "" }
-$cuaEnabled = if ($env:PAI_CUA_ENABLED) { $env:PAI_CUA_ENABLED } else { "true" }
-$cuaDriverExecutable = if ($env:PAI_CUA_DRIVER_EXECUTABLE) { $env:PAI_CUA_DRIVER_EXECUTABLE } else { "" }
-$cuaDriverSocket = if ($env:PAI_CUA_DRIVER_SOCKET) { $env:PAI_CUA_DRIVER_SOCKET } else { "\\.\pipe\cua-driver" }
-$cuaDriverMode = if ($env:PAI_CUA_DRIVER_MODE) { $env:PAI_CUA_DRIVER_MODE } else { "mcp" }
-$cuaDriverVersion = if ($env:PAI_CUA_DRIVER_VERSION) { $env:PAI_CUA_DRIVER_VERSION } else { "" }
+$existingLauncherText = if ($existingWorkerLauncher -and (Test-Path -LiteralPath $existingWorkerLauncher)) { Get-Content -LiteralPath $existingWorkerLauncher -Raw } else { "" }
+function Get-PreviousSetting([string]$Name) {
+  if ($existingLauncherText -match ('(?m)^set "' + [regex]::Escape($Name) + '=([^"]*)"\r?$')) { return $Matches[1] }
+  return $null
+}
+$omlxEnabled = if ($env:PAI_OMLX_ENABLED) { $env:PAI_OMLX_ENABLED } elseif (Get-PreviousSetting "PAI_OMLX_ENABLED") { Get-PreviousSetting "PAI_OMLX_ENABLED" } else { "true" }
+$omlxApiKeyFile = if ($env:PAI_OMLX_API_KEY_FILE) { $env:PAI_OMLX_API_KEY_FILE } elseif (Get-PreviousSetting "PAI_OMLX_API_KEY_FILE") { Get-PreviousSetting "PAI_OMLX_API_KEY_FILE" } else { Join-Path $env:USERPROFILE ".omlx\settings.json" }
+$lmstudioEnabled = if ($env:PAI_LMSTUDIO_ENABLED) { $env:PAI_LMSTUDIO_ENABLED } elseif (Get-PreviousSetting "PAI_LMSTUDIO_ENABLED") { Get-PreviousSetting "PAI_LMSTUDIO_ENABLED" } else { "true" }
+$ollamaEnabled = if ($env:PAI_OLLAMA_ENABLED) { $env:PAI_OLLAMA_ENABLED } elseif (Get-PreviousSetting "PAI_OLLAMA_ENABLED") { Get-PreviousSetting "PAI_OLLAMA_ENABLED" } else { "true" }
+$opencodeEnabled = if ($env:PAI_OPENCODE_ENABLED) { $env:PAI_OPENCODE_ENABLED } elseif ($null -ne (Get-PreviousSetting "PAI_OPENCODE_ENABLED")) { Get-PreviousSetting "PAI_OPENCODE_ENABLED" } else { "" }
+$opencodeExecutable = if ($env:PAI_OPENCODE_EXECUTABLE) { $env:PAI_OPENCODE_EXECUTABLE } elseif (Get-PreviousSetting "PAI_OPENCODE_EXECUTABLE") { Get-PreviousSetting "PAI_OPENCODE_EXECUTABLE" } else { "" }
+$cuaEnabled = if ($env:PAI_CUA_ENABLED) { $env:PAI_CUA_ENABLED } elseif (Get-PreviousSetting "PAI_CUA_ENABLED") { Get-PreviousSetting "PAI_CUA_ENABLED" } else { "false" }
+$cuaDriverExecutable = if ($env:PAI_CUA_DRIVER_EXECUTABLE) { $env:PAI_CUA_DRIVER_EXECUTABLE } elseif (Get-PreviousSetting "PAI_CUA_DRIVER_EXECUTABLE") { Get-PreviousSetting "PAI_CUA_DRIVER_EXECUTABLE" } else { "" }
+$cuaDriverSocket = if ($env:PAI_CUA_DRIVER_SOCKET) { $env:PAI_CUA_DRIVER_SOCKET } elseif (Get-PreviousSetting "PAI_CUA_DRIVER_SOCKET") { Get-PreviousSetting "PAI_CUA_DRIVER_SOCKET" } else { "\\.\pipe\cua-driver" }
+$cuaDriverMode = if ($env:PAI_CUA_DRIVER_MODE) { $env:PAI_CUA_DRIVER_MODE } elseif (Get-PreviousSetting "PAI_CUA_DRIVER_MODE") { Get-PreviousSetting "PAI_CUA_DRIVER_MODE" } else { "mcp" }
+$cuaDriverVersion = if ($env:PAI_CUA_DRIVER_VERSION) { $env:PAI_CUA_DRIVER_VERSION } elseif (Get-PreviousSetting "PAI_CUA_DRIVER_VERSION") { Get-PreviousSetting "PAI_CUA_DRIVER_VERSION" } else { "" }
+
+if ($opencodeEnabled -eq "true" -and [string]::IsNullOrWhiteSpace($opencodeExecutable)) {
+  $nativeOpenCode = Get-Command opencode.exe -CommandType Application -ErrorAction SilentlyContinue
+  if ($nativeOpenCode) { $opencodeExecutable = $nativeOpenCode.Source }
+}
 
 if ($cuaEnabled -eq "true" -and [string]::IsNullOrWhiteSpace($cuaDriverExecutable)) {
   $cuaCommand = Get-Command cua-driver.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -185,7 +326,7 @@ foreach ($entry in @(
 if ($omlxEnabled -notin @("true", "false")) { Fail "PAI_OMLX_ENABLED must be true or false" }
 if ($lmstudioEnabled -notin @("true", "false")) { Fail "PAI_LMSTUDIO_ENABLED must be true or false" }
 if ($ollamaEnabled -notin @("true", "false")) { Fail "PAI_OLLAMA_ENABLED must be true or false" }
-if ($opencodeEnabled -notin @("true", "false")) { Fail "PAI_OPENCODE_ENABLED must be true or false" }
+if ($opencodeEnabled -and $opencodeEnabled -notin @("true", "false")) { Fail "PAI_OPENCODE_ENABLED must be true or false" }
 if ($cuaEnabled -notin @("true", "false")) { Fail "PAI_CUA_ENABLED must be true or false" }
 if ($cuaDriverMode -notin @("mcp", "cli")) { Fail "PAI_CUA_DRIVER_MODE must be mcp or cli" }
 if ($cuaEnabled -eq "true") {
@@ -198,6 +339,21 @@ if ($cuaEnabled -eq "true") {
 }
 if (!(Test-Path -LiteralPath $DataDirectory -PathType Container)) { New-Item -ItemType Directory -Force -Path $DataDirectory | Out-Null }
 if (!(Test-Path -LiteralPath $LogDirectory -PathType Container)) { New-Item -ItemType Directory -Force -Path $LogDirectory | Out-Null }
+
+# Consume any one-time installer invite into the private Worker data directory.
+$inviteWasProvided = $false
+if ($env:PAI_WORKER_INSTALL_INVITE) {
+  $inviteWasProvided = $true
+  Save-WorkerInstallInvite $env:PAI_WORKER_INSTALL_INVITE ""
+  Remove-Item Env:PAI_WORKER_INSTALL_INVITE
+}
+if ($env:PAI_WORKER_INSTALL_INVITE_FILE) {
+  $inviteWasProvided = $true
+  $inviteInput = $env:PAI_WORKER_INSTALL_INVITE_FILE
+  Save-WorkerInstallInvite "" $inviteInput
+  Remove-Item -LiteralPath $inviteInput -Force
+  Remove-Item Env:PAI_WORKER_INSTALL_INVITE_FILE
+}
 
 $tempDirectory = Join-Path ([IO.Path]::GetTempPath()) ("pai-worker-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDirectory | Out-Null
@@ -332,7 +488,7 @@ set "PAI_OMLX_ENABLED=$(CmdLiteral $omlxEnabled)"
 set "PAI_OMLX_API_KEY_FILE=$(CmdLiteral $omlxApiKeyFile)"
 set "PAI_LMSTUDIO_ENABLED=$(CmdLiteral $lmstudioEnabled)"
 set "PAI_OLLAMA_ENABLED=$(CmdLiteral $ollamaEnabled)"
-set "PAI_OPENCODE_ENABLED=$(CmdLiteral $opencodeEnabled)"
+$(if ($opencodeEnabled) { 'set "PAI_OPENCODE_ENABLED=' + (CmdLiteral $opencodeEnabled) + '"' })
 set "PAI_OPENCODE_EXECUTABLE=$(CmdLiteral $opencodeExecutable)"
 set "PAI_CUA_ENABLED=$(CmdLiteral $cuaEnabled)"
 set "PAI_CUA_DRIVER_EXECUTABLE=$(CmdLiteral $cuaDriverExecutable)"
@@ -361,7 +517,7 @@ exit `$workerExit
   $action = New-ScheduledTaskAction -Execute $powershellExecutable -Argument $actionArguments -WorkingDirectory $workerDirectory
   $trigger = New-ScheduledTaskTrigger -AtLogOn -User $principalUser
   $principal = New-ScheduledTaskPrincipal -UserId $principalUser -LogonType Interactive -RunLevel Limited
-  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 3650) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+  $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
   Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
   Start-ScheduledTask -TaskName $taskName
   for ($attempt = 0; $attempt -lt 30; $attempt++) {
@@ -374,10 +530,47 @@ exit `$workerExit
     $logTail = if (Test-Path -LiteralPath $logPath) { (Get-Content -LiteralPath $logPath -Tail 40) -join [Environment]::NewLine } else { "(worker log was not created)" }
     Fail "Scheduled Task is $taskState instead of Running. LastTaskResult=$($taskInfo.LastTaskResult). Log: $logPath`n$logTail"
   }
+
+  $bootHelper = Join-Path $sourceCache "packaging\shared\worker-boot-presence.mjs"
+  if (!(Test-Path -LiteralPath $bootHelper -PathType Leaf)) { Fail "boot-presence helper is missing from the Worker source" }
+  $bootConfig = Join-Path $DataDirectory (".boot-config-" + [Guid]::NewGuid().ToString("N") + ".json")
+  $bootReady = $false
+  $bootAttemptLimit = if ($inviteWasProvided) { 36 } else { 1 }
+  for ($attempt = 0; $attempt -lt $bootAttemptLimit; $attempt++) {
+    & $nodeBinary --experimental-strip-types (Join-Path $sourceCache "apps\worker\src\cli.ts") boot-config --output $bootConfig --origin $Origin --data-dir $DataDirectory *> $null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $bootConfig -PathType Leaf)) { $bootReady = $true; break }
+    if ($inviteWasProvided) { Start-Sleep -Seconds 5 }
+  }
+  $bootPending = $false
+  if (!$bootReady) {
+    Remove-Item -LiteralPath $bootConfig -Force -ErrorAction SilentlyContinue
+    if ($inviteWasProvided) { Fail "the paired Worker did not produce boot-presence credentials; check its log and download a fresh installer if the invite expired" }
+    $bootPending = $true
+    Write-Output "Worker desktop installation succeeded. Enrollment is pending; approve it at $Origin/workers, then rerun this installer to add the pre-login heartbeat."
+  }
+  if ($bootReady) {
+  $currentUserSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $icacls = Join-Path $env:WINDIR "System32\icacls.exe"
+  & $icacls $bootConfig "/inheritance:r" "/grant:r" "*${currentUserSid}:(R)" "*S-1-5-18:F" "*S-1-5-32-544:R" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $bootConfig -Force -ErrorAction SilentlyContinue; Fail "could not restrict temporary boot-presence credentials" }
+  $bootPayload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -Compress @{ nodePath = $nodeBinary; helperPath = $bootHelper; configPath = $bootConfig })))
+  $elevatedScript = $bootElevatedScriptTemplate.Replace("__BOOT_INPUT_BASE64__", $bootPayload)
+  $encodedCommand = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($elevatedScript))
+  Write-Output "Administrator approval is required once to install the pre-login heartbeat service."
+  try {
+    $elevated = Start-Process -FilePath $powershellExecutable -Verb RunAs -ArgumentList @("-NoProfile", "-EncodedCommand", $encodedCommand) -Wait -PassThru
+  } catch {
+    Remove-Item -LiteralPath $bootConfig -Force -ErrorAction SilentlyContinue
+    Fail "administrator approval was not granted; the signed-in Worker remains installed. $($_.Exception.Message)"
+  }
+  if ($elevated.ExitCode -ne 0) { Remove-Item -LiteralPath $bootConfig -Force -ErrorAction SilentlyContinue; Fail "elevated boot installer exited with code $($elevated.ExitCode); the signed-in Worker remains installed" }
+  Remove-Item -LiteralPath $bootConfig -Force -ErrorAction SilentlyContinue
+  }
   $installSucceeded = $true
   if ($sourceBackupPath -and (Test-Path -LiteralPath $sourceBackupPath)) { Remove-Item -LiteralPath $sourceBackupPath -Recurse -Force }
   Write-Output (ConvertTo-Json @{ task = $taskName; origin = $Origin; dataDirectory = $DataDirectory; executable = $WorkerExecutable; backgroundLauncher = $scheduledLauncherPath; source = $sourceCache; node = $nodeBinary; log = $logPath; runLevel = "Limited" })
-  Write-Output "Worker installed and started. Existing approved identities do not create a new pending enrollment."
+  if ($bootPending) { Write-Output "Worker installed and started. Enrollment is pending; approve it at $Origin/workers and rerun this installer to install the pre-login heartbeat." }
+  else { Write-Output "Worker installed and started. Existing approved identities do not create a new pending enrollment." }
 } finally {
   if ($installSucceeded -and $sourceBackupPath -and (Test-Path -LiteralPath $sourceBackupPath)) { Remove-Item -LiteralPath $sourceBackupPath -Recurse -Force -ErrorAction SilentlyContinue }
   if (Test-Path -LiteralPath $tempDirectory) { Remove-Item -LiteralPath $tempDirectory -Recurse -Force -ErrorAction SilentlyContinue }

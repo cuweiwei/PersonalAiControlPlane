@@ -4,7 +4,7 @@
 
 ## Worker 安裝與桌面需求
 
-Windows、macOS、Linux 安裝器預設會安裝缺少的 Cua Driver、設定本機 endpoint，並啟動對應使用者工作階段中的 driver service 與 Worker。若不需要 computer use，可在執行安裝器前設定 `PAI_CUA_ENABLED=false`。既有 driver 會沿用；只有 driver 不存在時才會安裝。可選擇以 `PAI_CUA_DRIVER_VERSION` 指定 driver 發行版本。
+Windows、macOS、Linux 安裝器首次安裝預設停用 Computer Use，不會安裝 Cua Driver。若明確設定 `PAI_CUA_ENABLED=true`，安裝器會設定本機 endpoint 並啟動對應使用者工作階段中的 driver service；既有安裝重跑時會沿用目前的 enabled 設定。既有 driver 會沿用；只有 driver 不存在時才會安裝。可選擇以 `PAI_CUA_DRIVER_VERSION` 指定 driver 發行版本。
 
 安裝器使用者態安裝 Cua Driver，不會替 driver 放寬權限政策或自動授與 CP capability。Windows 必須從已登入的互動桌面執行，driver 以互動式登入工作啟動；macOS 由 `CuaDriver.app` LaunchAgent 啟動以保留 TCC 身分，使用者仍須在系統設定核准 Accessibility 與 Screen Recording。Linux 安裝器支援 Worker x64/arm64；CUA Driver Linux 圖形桌面目前以 x86_64 為支援基線，需要登入中的 X11/XWayland 或 driver 支援的 Wayland session、AT-SPI 2 與 systemd user manager。Debian/Ubuntu 缺少 `libxi6` 或 `at-spi2-core` 時，安裝器會使用 sudo 安裝套件。
 

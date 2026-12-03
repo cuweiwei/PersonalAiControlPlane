@@ -14,6 +14,10 @@ services:
       PAI_ARTIFACT_DIR: /data/artifacts
       PAI_HERMES_URL: ${PAI_HERMES_URL:-http://hermes-agent:9119}
       PAI_CONTROL_PLANE_ENTRY_URL: ${PAI_CONTROL_PLANE_ENTRY_URL:-https://gnest.taila77e5f.ts.net/}
+      # Admin actions require Tailscale Serve identity, this exact socket peer,
+      # and the configured public entry origin. Empty values fail closed.
+      PAI_ADMIN_LOGIN: ${PAI_ADMIN_LOGIN:-}
+      PAI_ADMIN_TRUSTED_PEER: ${PAI_ADMIN_TRUSTED_PEER:-}
       PAI_HERMES_ENTRY_URL: ${PAI_HERMES_ENTRY_URL:-https://gnest.taila77e5f.ts.net:9119/}
       PAI_HERMES_BRAIN_V2_ENABLED: "true"
       PAI_HERMES_OFFICE_URL: ${PAI_HERMES_OFFICE_URL:-http://hermes-agent:9121}
